@@ -1490,12 +1490,13 @@ class Function:
 
     def unmarked(self, word, what):
         """`word`, an sm_70 instruction of kind `what`, without its marks of register reuse. In
-        an instruction of the program (kept as it is, or on ordinary registers) the three bits
-        are marks only when its operands can bear them and its stall ends a group
-        (`machine.with_stall`); otherwise they name a batch, which is no hint and stays. (Cleared
-        whatever they were until 2026-11-20: a texture load of the program that reads a borrowed
-        register lost its batch.) What the translation adds names no batch."""
-        if what in ('same', 'ordinary registers') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
+        an instruction of the program (kept as it is, on ordinary registers, or a load without
+        its cache hint) the three bits are marks only when its operands can bear them and its
+        stall ends a group (`machine.with_stall`); otherwise they name a batch, which is no hint
+        and stays. (Cleared whatever they were until 2026-11-20: a texture load of the program
+        that reads a borrowed register lost its batch; and a load without its cache hint until
+        2026-11-26.) What the translation adds names no batch."""
+        if what in ('same', 'ordinary registers', 'without its cache hint') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
             return word
         return word & ~REUSE
 

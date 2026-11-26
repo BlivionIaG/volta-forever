@@ -158,6 +158,13 @@ def fewer_marks(want, got):
 
 
 BATCHES = {}
+# The kinds of instruction of a translation that are the instruction of the program itself: kept
+# as it is, on ordinary registers, or a load without its cache hint (the same class and table of
+# batches on both architectures, LTC64B and LTC128B in bits that sm_70 leaves unused). Each names
+# the batch of the original; what the translation adds names none. (A load without its hint was
+# taken for something added until 2026-11-26: 11,270 objections to the BARRIER_EXEMPT of the
+# loads of cuBLASLt 13's turing_sgemm, which Volta's own volta_sgemm has on the same loads.)
+OWN = ('same', 'ordinary registers', 'without its cache hint')
 
 
 def batch(mc, sm, word):
@@ -3841,8 +3848,10 @@ def main():
                 has = batch(mc, 70, int.from_bytes(b.data[part:part + 16], 'little'))
                 if has is None:
                     say(part, old, w, 'its stall, batch and marks of reuse are no combination the instruction has')
-                elif has != (named if w in ('same', 'ordinary registers') else 0):
+                elif w in OWN and has != named:
                     say(part, old, w, 'names another batch than the instruction (%s, and %s)' % (named, has))
+                elif w not in OWN and has != 0:
+                    say(part, old, w, 'names a batch (%s), which nothing that the translation adds does' % has)
             if whats[0].startswith('whole row'):
                 # A matrix load done as whole rows (docs/pairs.md, sections 2, 4 and 5): what its
                 # instructions load, run on the 32 lanes, is the rows of the design for an A or a

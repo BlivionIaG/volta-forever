@@ -496,6 +496,15 @@ check translated-waits-moved "SUMMARY: 7 PASS, 0 FAIL"
 log=$out/logs/translated-guard-written.log
 VF_BORROW=8 LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_guards.sm70.cubin" "$G/translate/k_guards.guard-written.sm75.cubin" >"$log" 2>&1
 check translated-guard-written "SUMMARY: 3 PASS, 0 FAIL" "3 kernels with emulated instructions were given to the program"
+# The loads with a cache hint again, each LDG naming the batch BARRIER_EXEMPT, as the loads of
+# NVIDIA's own matrix products do on sm_75 and on sm_70 (batched_hints.py: 56 loads of
+# k_hints.sm75.cubin as CUDA 13.5 compiled it). The hint goes and the batch stays, as on Volta's
+# own code; also where a load is made to say when it has read a borrowed register (VF_BORROW=1).
+for borrow in "" 1; do
+    log=$out/logs/translated-hints-batched$borrow.log
+    VF_BORROW=$borrow LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_hints.sm70.cubin" "$G/translate/k_hints.batched.sm75.cubin" >"$log" 2>&1
+    check "translated-hints-batched${borrow:+-borrow$borrow}" "SUMMARY: 8 PASS, 0 FAIL"
+done
 
 
 for lazy in 0 1; do

@@ -72,6 +72,10 @@ uniform registers and predicates"): this rule of the validator is what checks it
 `unpaired` gives the upper half another register, and `misruled` alters by one the immediate of an
 instruction made so (section 3).
 
+**Without its cache hint.** A load reads as the original without its `.LTC64B` or `.LTC128B`
+(how much the cache fetches with it: sm_70 has no such field, its bits are unused there; the
+class, its table of batches and its kind for the schedule are the same on both).
+
 **Sequences.** What stands for an instruction that has no such twin (the upper half of a
 product, a minimum or maximum, a stride, a constant at a uniform index) must be the instructions
 that its recipe gives, on the operands of the original.
@@ -269,6 +273,23 @@ with the next instruction waiting, and the distances between the steps and after
   borrowed register), instructions that do nothing may stand between: the schedule puts some
   where it needs more time than a stall holds, a wait holds for everything after it, and an
   instruction that does nothing reads and writes no register.
+- The three bits above the wait mask name a batch (NVIDIA's tables `TABLES_opex_*`) or, with a
+  stall that ends a group in an instruction whose operands can bear them, they are marks of
+  register reuse. They are a combination that the table has; an instruction of the program (kept
+  as it is, on ordinary registers, or a load without its cache hint) names the batch of the
+  original, and what the translation adds names none. What a batch does is not documented: the
+  descriptions give names only (NOP, BATCH_START, BATCH_START_TILE, REQ_BAR, BATCH_END,
+  BARRIER_EXEMPT). The rule rests on NVIDIA's code. ptxas names none anywhere, for sm_70 as for
+  sm_75. NVIDIA's own matrix products name BARRIER_EXEMPT on LDG, STG and BRA, on both
+  architectures: 7,592 of the 12,546 LDGs of the four sm_70 cubins of cuBLASLt 12.9 that hold
+  `volta_sgemm`, each with its scoreboards as any load has them. In 192 twins of cuBLASLt 13's
+  `turing_sgemm` and 12.9's `volta_sgemm`, 1,626 loads with a cache hint are, bit for bit, the
+  sm_70 word with the hint cleared and the batch kept, and none is the word with the batch
+  cleared. (Until 2026-11-26 a load without its cache hint was taken for something added: 11,270
+  objections in 14 cubins of cuBLASLt 13 when a pull request made their `turing_sgemm`
+  translatable, to the BARRIER_EXEMPT that `volta_sgemm` has on the same loads; and the translator
+  dropped the batch of such a load where it made it say when it had read a borrowed register. The
+  control `rebatched` is for this.)
 - A predicate given back from a register of the translation comes nine cycles or more after the
   instructions before it, in straight-line code, that read that predicate.
 - After the last step of a product, eight cycles pass before anything but another product reads
@@ -315,7 +336,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 117
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 118
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -382,6 +403,7 @@ control was written for: a fault often breaks more than one rule.)
 | `unlisted` | The translation as it is, and a map that leaves out one instruction of each function (what the map does not have, the check did not look at) | default: 38 of 38 |
 | `swapped` | Two instructions of the result that follow each other are exchanged, and the map says so: each is what the map says, in another order | default: 38 of 38 |
 | `batched` | An instruction with marks of register reuse that gets a stall which does not end its group keeps the marks, which then name a batch (as until 2026-11-17) | default: 1 of 1 |
+| `rebatched` | A load without its cache hint names another batch than the load: none where it names one (as the translator gave it where it made the load say when it had read, until 2026-11-26), BARRIER_EXEMPT where it names none | default: 10 of 10 |
 | `unmoved` | The relocations on code stay at the offsets they had, where other instructions are now (as until 2026-11-17; cuFFT has such kernels) | default: 1 of 1 |
 | `named` | The first relocation on code is made to name the function it is on, and the function is translated all the same: the place it names would have moved | default: 1 of 1 |
 | `unguarded` | The loads that stand for a matrix load under a guard have no guard | default: 6 of 6; `=8`: 3 of 3 |
@@ -751,7 +773,7 @@ conversions, instructions on uniform registers under a guard, `UIMAD` with an im
 `UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), and loads with a cache hint (`k_hints.cu`,
 also against what the CPU computes), one kind of rewriting each.
 
-Two of the files run a second time from a cubin changed by hand into something that compilers
+Three of the files run a second time from a cubin changed by hand into something that compilers
 do not write, or write rarely, and that a translation must still get right:
 
 - the seven memory kernels with another, equivalent schedule
@@ -769,6 +791,11 @@ do not write, or write rarely, and that a translation must still get right:
   has such an instruction on a uniform register: of the 103.5 million instructions of the two
   corpora (section 4), 323 write the predicate that guards them, and none of those writes a
   uniform register.
+- the loads with a cache hint with each LDG of them naming the batch BARRIER_EXEMPT
+  (`tests/kernels/translate/batched_hints.py`, 56 loads), as the loads of NVIDIA's own matrix
+  products do: the load keeps its batch when it loses its hint, by default and where it is made
+  to say when it has read a borrowed register (`VF_BORROW=1`). ptxas makes no such load; cuBLASLt
+  13's `turing_sgemm` and cuBLASLt 12.9's `volta_sgemm` have them in the same places.
 
 ### Rewritten instructions against host models
 

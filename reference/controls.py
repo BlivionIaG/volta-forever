@@ -35,6 +35,9 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 function (what the map does not have, the check did not look at)
     batched     an instruction with marks of register reuse that gets a stall which does not end
                 its group keeps the marks, which then name a batch (as until 2026-11-17)
+    rebatched   a load without its cache hint names another batch than the load: none where it
+                names one (as the translator gave it where it was made to say when it had read,
+                until 2026-11-26), BARRIER_EXEMPT where it names none
     unmoved     the relocations on code stay at the offsets they had, where other instructions
                 are now (as until 2026-11-17; cuFFT has such kernels)
     named       the first relocation on code is made to name the function it is on, and the
@@ -872,6 +875,7 @@ def patched(control):
         'unlisted': {},
         'swapped': {},
         'batched': {},
+        'rebatched': {},
         'unmoved': {},
         'named': {},
         'unguarded': {'matrix_load': unguarded},
@@ -1339,7 +1343,7 @@ def patched(control):
     return all_controls[control]
 
 
-CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 # (Those of pairs of products on whole rows: only when the translator makes them, not with VF_PAIRS=0.)
 PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk', 'inplace', 'stepfast', 'unsettled', 'unsynced', 'unpermuted', 'unconverted', 'notalso']
 CONTROLS += PAIR_CONTROLS
@@ -1726,6 +1730,31 @@ def run(mc, control, path, out_dir, untouched, validated=True):
                     break
             section.data = bytes(data)
         out = container.write()
+    elif control == 'rebatched':
+        # Every load without its cache hint: no batch where it names one, BARRIER_EXEMPT (5)
+        # where it names none, with the same stall (where NVIDIA's table has that combination).
+        # On the translation as the translator gives it, after its last attempt (an attempt it
+        # gives up is not in it), by the map's rows: nothing of Function.translate is patched.
+        container = elf.Elf(out)
+        for name, new, old, what in listing:
+            if what != 'without its cache hint':
+                continue
+            section = container.section('.text.' + name)
+            data = bytearray(section.data)
+            word = int.from_bytes(data[new:new + 16], 'little')
+            d = mc.decode(70, word)
+            if d is None:
+                continue
+            field, table = next((fields[0], x[0]) for kind, fields, x in mc.d70.plan(d.c) if kind == 'table' and x[0].startswith('TABLES_opex'))
+            values = {(int(a[0]), int(a[1])): int(v) for a, v in mc.md70.tables[table]}
+            batch, stall = next(key for key, v in values.items() if v == field.get(word))
+            other = values.get((0 if batch else 5, stall))
+            if other is not None:
+                data[new:new + 16] = field.put(word, other).to_bytes(16, 'little')
+                section.data = bytes(data)
+        out = container.write()
+        if out == untouched[path]:
+            return None, ''
     elif control == 'unmoved':
         # The translation as it is; the relocations on code where they were in the original.
         container, before = elf.Elf(out), elf.Elf(source)

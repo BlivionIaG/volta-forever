@@ -1578,3 +1578,44 @@ fn a_result_of_double_precision_is_read_no_earlier_than_volta_reads_one() {
     let through = ends(&[with_stall(board(DSETP, 0), 2, false), nop, nop], &[32], true);
     assert_eq!(through[0] + through[1], 15, "{through:?}");
 }
+
+/// A load that loses its cache hint (LTC64B, LTC128B: sm_70 has no such field, the bits are
+/// unused there) stays the instruction of the program: it keeps the batch it names, as Volta's
+/// own code has BARRIER_EXEMPT on the same loads. Also where it reads a borrowed register and is
+/// made to say when it has read (`VF_BORROW` 1, 3 and 8 here): until 2026-11-26 it lost its batch
+/// there, as what the translation adds has none.
+#[test]
+fn a_load_without_its_cache_hint_keeps_its_batch() {
+    let original = include_bytes!("../../../../tests/kernels/translate/k_hints.batched.sm75.cubin");
+    let input = crate::elf::Elf::parse(original).unwrap();
+    let word = |elf: &crate::elf::Elf, function: &str, at: u64| {
+        let code = &elf.sections[elf.section(&format!(".text.{function}")).unwrap()].data;
+        u128::from_le_bytes(code[at as usize..at as usize + 16].try_into().unwrap())
+    };
+    let sp2 = 3u128 << 68;
+    for borrow in [BORROW_DEFAULT, 1, 3, 8] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let result = translate_with_options(original, true, &opts).unwrap();
+        assert!(result.report.iter().all(|function| function.refused.is_none()));
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let mut seen = 0;
+        for (function, new, old, what) in result.map.unwrap() {
+            if what != "without its cache hint" {
+                continue;
+            }
+            let (before, after) = (word(&input, &function, old), word(&out, &function, new));
+            assert_ne!(before & sp2, 0);
+            assert_eq!(after & sp2, 0);
+            assert_eq!(
+                after & REUSE,
+                before & REUSE,
+                "{function}+{old:#x} at VF_BORROW={borrow}"
+            );
+            seen += usize::from(before & REUSE == 5 << 122);
+        }
+        assert_eq!(seen, 27, "VF_BORROW={borrow}");
+    }
+}

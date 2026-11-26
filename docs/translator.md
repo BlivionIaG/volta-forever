@@ -128,7 +128,7 @@ What sm_75 has and sm_70 lacks:
 | Memory at `[register * 4, 8 or 16]` in shared memory | 0.5 % | `SHF.L` of the register into a kept copy, then the plain address form |
 | `IMNMX` (integer minimum and maximum) | 0.12 % | `ISETP` into a dead predicate, then `SEL` |
 | Turing's tensor-core instructions (`HMMA.1688`, `LDSM`) | 0.02 % | Volta's own products (`HMMA.884`) and shuffles; see section 6 |
-| A cache hint on loads (`LDG.E.LTC128B`) | 0.02 % | The hint is dropped |
+| A cache hint on loads (`LDG.E.LTC128B`) | 0.02 % | The hint is dropped (sm_70 has no such field); the load keeps the batch it names |
 
 The shares are of all the instructions of PyTorch's 475 cubins (by nvdisasm's
 text of each word that is no sm_70 instruction; an instruction with a uniform
