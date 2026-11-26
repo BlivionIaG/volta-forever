@@ -477,6 +477,7 @@ mc k_switch 12
 mc k_memory 7
 mc k_convert 2
 mc k_guards 3
+mc k_hints 8
 # The memory kernels again with another, equivalent schedule (waits_moved.py: where a load is
 # followed by a ULDC and then by its first reader, the wait is on the ULDC instead of the reader;
 # 6 waits of k_memory.sm75.cubin as CUDA 13.5 compiled it). Whatever an instruction becomes, its

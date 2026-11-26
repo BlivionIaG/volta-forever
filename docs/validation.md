@@ -745,10 +745,11 @@ layer, and each kernel must give what the sm_70 build gives on the same inputs. 
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
 
-Twelve source files, 62 kernels: all the same as their native builds. They cover uniform
+Thirteen source files, 70 kernels: all the same as their native builds. They cover uniform
 registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
-conversions, instructions on uniform registers under a guard, and `UIMAD` with an immediate and
-`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), one kind of rewriting each.
+conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
+`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), and loads with a cache hint (`k_hints.cu`,
+also against what the CPU computes), one kind of rewriting each.
 
 Two of the files run a second time from a cubin changed by hand into something that compilers
 do not write, or write rarely, and that a translation must still get right:
