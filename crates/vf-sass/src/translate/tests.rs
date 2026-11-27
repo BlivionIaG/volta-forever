@@ -1828,8 +1828,10 @@ fn a_rebuilt_turing_load_names_no_batch() {
 #[test]
 fn the_upper_written_fixture_has_a_pair_its_callee_breaks() {
     let mut dec75 = Decoder::new(75);
-    let image = crate::elf::Elf::parse(include_bytes!("../../../../tests/kernels/k_lepc_upper.sm75.cubin"))
-        .expect("the fixture");
+    let image = crate::elf::Elf::parse(include_bytes!(
+        "../../../../tests/kernels/translate/k_lepc.upper-written.sm75.cubin"
+    ))
+    .expect("the fixture");
     let section = &image.sections[image.section(".text.k_lepc").expect("its code")];
     let words: Vec<u128> = section
         .data
