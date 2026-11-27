@@ -55,9 +55,10 @@ if [ $# -eq 0 ]; then
     # (Marks of register reuse that name a batch; relocations on code; within a kernel's own
     # count, a register that holds two uniform predicates in turn, and one that is the home of
     # two uniform registers in turn; what a store reads written under the complement of its guard;
-    # the lane of a product at level 3 read into a register put away there.)
+    # the lane of a product at level 3 read into a register put away there; a branch on a DSETP
+    # behind a fence, whose ERRBAR drains.)
     for n in cudnn-libcudnn_engines_precompiled/0086 cuda135-libcufft/9552 cu13-libcublasLt/0066 cu13-libcusparse/0046 \
-            nccl-libnccl/0129 cudnn-libcudnn_engines_precompiled/0854; do
+            nccl-libnccl/0129 cudnn-libcudnn_engines_precompiled/0854 cu13-libcusolver/0046; do
         [ -f "$HELDOUT/$n.sm_75.cubin" ] && set -- "$@" "$HELDOUT/$n.sm_75.cubin"
     done
 fi

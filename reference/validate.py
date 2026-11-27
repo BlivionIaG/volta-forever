@@ -83,7 +83,8 @@ them), with the translator's tables only for what kind an instruction is and wha
   path that the code's own branches give (not through a register, a BSYNC or a return), no
   earlier than Volta's own code reads one, whether or not a scoreboard announces it and
   the reader waits: 8 cycles later by an instruction of the same pipe (double or half
-  precision), 9 by any other, and a predicate of DSETP 15 as a guard or by a branch
+  precision), 9 by any other, and a predicate of DSETP 15 as a guard or by a branch, unless an
+  ERRBAR whose scheduling field is DRAIN stands between
   (`double_read_early`; code for sm_80 has 6 and 14, docs/validation.md, section 8).
 Not checked: that an instruction comes late enough after one of the translation whose result it
 reads and that names no scoreboard (the translator's table of distances is taken on trust).
@@ -2356,11 +2357,28 @@ def double_read_early(mc, code):
     code for sm_70, with a scoreboard or without; sm_80 code keeps fewer, and its translation
     must not). The cycles are those of the instructions passed on the path. (Until 2026-11-25 in
     straight-line code only: the reader at a branch's target was not looked at, and the
-    translator did not keep it away either.)"""
+    translator did not keep it away either.)
+
+    A path ends at an ERRBAR whose scheduling field is DRAIN (0: `USCHED_INFO` of the
+    descriptions), as every ERRBAR of NVIDIA's code has it (after MEMBAR.SC.GPU or .SYS, what a
+    fence becomes): the warp issues nothing after it until what it issued before has drained,
+    and NVIDIA's compilers read what came before sooner after it. In the 1,331 cubins of sm_70
+    code compiled by NVIDIA looked at (cuSOLVER, cuSPARSE, cuBLAS, cuBLASLt, cuRAND and
+    cuSOLVERMg of CUDA 12.9, PyTorch's code for sm_70, llama.cpp built for sm_70), the 14 of
+    129,658 readers of a predicate of DSETP as a guard or by a branch that come before 15 cycles
+    all come after such an ERRBAR, at 14, in kernels of cuSOLVER; CUDA 12.9 for sm_70 and CUDA
+    13.5 for sm_75 put such a guard 12 cycles after its DSETP (`tests/kernels/translate/
+    k_fence.cu`) and keep it 15 cycles away behind MEMBAR.SC.CTA, which has no ERRBAR. A
+    scoreboard waited for does not end a path: with a wait between or at the reader, Volta's own
+    code keeps the reader 15 cycles away all the same (docs/validation.md, section 8). (Until
+    2026-11-27 the drain counted no cycle: the rule objected to 24 readers in four cubins of
+    cuSOLVER in the held-out corpus, translated as the same kernels are in cuSOLVER's own code
+    for sm_70.)"""
     words = [int.from_bytes(code[i:i + 16], 'little') for i in range(0, len(code) - 15, 16)]
     decoded = [mc.decode(70, w) for w in words]
     nexts = code_successors(mc, words, decoded)
     stall = [(w >> USCHED) & 15 for w in words]
+    drain = [d is not None and d.mnemonic == 'ERRBAR' and (w >> USCHED) & 31 == 0 for w, d in zip(words, decoded)]
     out, looked = [], 0
     for k, d in enumerate(decoded):
         if d is None or d.mnemonic not in DOUBLE or not d.writes:
@@ -2383,7 +2401,7 @@ def double_read_early(mc, code):
                 if key not in found or distance < found[key][0]:
                     found[key] = (distance, need)
             written -= set(y.writes)
-            if written:
+            if written and not drain[j]:
                 stack += [(n, distance + stall[j], written) for n, branch in nexts[j]]
         looked += len(found)
         for (j, letter, register, role), (distance, need) in sorted(found.items()):

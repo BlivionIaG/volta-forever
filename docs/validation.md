@@ -357,7 +357,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 125
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 126
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -379,8 +379,8 @@ the controls need), 2026-11-23:
 
 Eighty minutes with 24 processes.
 
-Of the twelve controls written since, two are in section 8 (`doublesoon`, `doubleacross`), and
-one is `rebatched` (section 2, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
+Of the thirteen controls written since, three are in section 8 (`doublesoon`, `doubleacross`,
+`drainless`), and one is `rebatched` (section 2, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
 registers"; pull request #15): `unpaired` gives the upper half of a 64-bit uniform operand
 another register than the one above its lower half's, and `misruled` alters by one the immediate
 of the first instruction of a function that a rule translates to ordinary registers. At the
@@ -807,7 +807,7 @@ Everything in this section ran on a V100 through the layer as it is built from t
 ### Translated kernels against native builds
 
 `tests/gpu/run.sh` compiles each source of `tests/kernels/translate/` (but `k_lepc.cu`, whose
-cubins are made for the host only) for sm_70 with CUDA 12.9.2 and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
+cubins are made for the host only, and `k_fence.cu`, below) for sm_70 with CUDA 12.9.2 and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
 layer, and each kernel must give what the sm_70 build gives on the same inputs. The native build
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
@@ -816,7 +816,9 @@ Thirteen source files, 70 kernels: all the same as their native builds. They cov
 registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
 conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
 `UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), and loads with a cache hint (`k_hints.cu`,
-also against what the CPU computes), one kind of rewriting each.
+also against what the CPU computes), one kind of rewriting each. (`k_fence.cu`, a comparison of
+doubles read by a branch behind a fence, is there for the validator and its controls, section 8;
+the suite does not run it.)
 
 Three of the files run a second time from a cubin changed by hand into something that compilers
 do not write, or write rarely, and that a translation must still get right:
@@ -1367,6 +1369,40 @@ What was done:
   corpus was not run again). Control `doublesoon` (`reference/controls.py`: the reader after
   an instruction of double precision 6 cycles after it; objected to 237 times in a cubin of
   double-precision kernels built for sm_75, and in PyTorch's 0097).
+- **After a fence** (2026-11-27). The held-out corpus validated with this rule (it had not been
+  since the rule came, in 0.1.6) had 24 problems in 4 of its cubins, every one a branch 14
+  cycles after the `DSETP` whose predicate it reads, behind `MEMBAR.SC.GPU`, `ERRBAR` and
+  `CCTL.IVALL` (what `__threadfence()` becomes): cuSOLVER's triangular solves of the CUDA 13
+  wheel and of CUDA 13.5 (`spcsrsv2_solve_{lower,upper}_nontrans_byLevel_kernel` and the four
+  `rfcsrsv2_solve_batch_same_pattern_2d` kernels, of `double` and `double2`: 24 functions). The
+  rule was wrong, not the translation. cuSOLVER 12.9's own code for sm_70 (its cubins 0046 and
+  0066) has these kernels with the same instructions and the same stall counts, 14 cycles. Of
+  the 129,658 readers of a predicate of `DSETP` as a guard or by a branch in 1,331 cubins of
+  NVIDIA's code for sm_70 (cuSOLVER, cuSPARSE, cuBLAS, cuBLASLt, cuRAND and cuSOLVERMg of CUDA
+  12.9; PyTorch's code for sm_70; llama.cpp built for sm_70; the double-precision kernels of the
+  review), 14 come before 15 cycles, all at 14 behind such an `ERRBAR`, in these kernels; no
+  other distance of the rule is ever shorter there (4.8 million readers of the four
+  instructions in all). The scheduling field of every `ERRBAR` of NVIDIA's code is 0 (7,399 in
+  that sm_70 code, 1,937 in PyTorch's sm_75 code, 18,500 in the held-out corpus), and no other
+  instruction executed has it in that sm_70 code (52 million instructions); the descriptions
+  of both instruction sets call it DRAIN: nothing issues after the `ERRBAR` until what was
+  issued before has drained. Behind it NVIDIA's compilers read sooner: built here
+  (`tests/kernels/translate/k_fence.cu`), CUDA 12.9 for sm_70 and CUDA 13.5 for sm_75 put the
+  branch on a `DSETP` 12 cycles after it behind `__threadfence()`, 13 behind
+  `__threadfence_system()` (`MEMBAR.SC.SYS`), the guard of an `ISETP` 11 (12 in the table of
+  distances), and keep the branch 15 cycles away behind `__threadfence_block()`
+  (`MEMBAR.SC.CTA`, with no `ERRBAR`). A wait for the scoreboard of the `DSETP` is not what
+  allows it: Volta's own code keeps a reader 15 cycles away with the wait at the reader (58,250
+  of 58,262 readers, the other 12 behind an `ERRBAR`) and with a wait between (55,771 of
+  55,785; readers come there as little as one cycle after the instruction that waits, 3,176
+  of them, and still 15 cycles after the `DSETP`). So a path of the rule now ends at an
+  `ERRBAR` whose field is DRAIN, and a wait does not end it. The four cubins are at 0 problems;
+  their translations are those of 0.1.5 and 0.1.6, byte for byte. Control `drainless` (the
+  drain made a stall of one, and the reader brought one cycle under 15 where it was not
+  already): objected to in `k_fence.sm75.cubin` and in cuSOLVER's cubin; not objected to under a
+  rule that lets a wait for the scoreboard end a path, nor under one that ends it at any
+  `ERRBAR` whatever its field. What a drain does on a V100 was not measured: what is taken here
+  is what NVIDIA's compilers do.
 - **No form of double precision passes** all the same: a word passes by its class only in a
   form that ran right on a V100 (`reference/ampere-evidence.txt`: 74 forms of 43 classes), and
   the generator refuses a form of these four instructions, until the measurement that decides

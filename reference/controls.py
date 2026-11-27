@@ -28,6 +28,12 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 the branch (as the reciprocal of a double-precision division is in code for
                 sm_80: the schedule sees straight-line code, and so did the validator's rule
                 until 2026-11-25)
+    drainless   where an instruction whose scheduling field is DRAIN (an ERRBAR after
+                MEMBAR.SC.GPU) stands between an instruction of double precision and a reader of
+                its result that is closer than Volta's distance, the drain becomes a stall of
+                one, and the reader is brought one cycle under that distance if it is not
+                already (from the instruction before it): what the validator lets pass after a
+                drain, it must not let pass without one, wait for a scoreboard or not
     returns     a number that makes a return address is off by one instruction
     waitless    what an instruction waited for, the first instruction of what it became does not
                 wait for (ULDC lost its wait that way until a review found it)
@@ -698,6 +704,39 @@ def patched(control):
                 if not written:
                     break
 
+    def drainless(self):
+        schedule(self)
+        items = self.items
+        for k, item in enumerate(items):
+            if item.d.mnemonic not in ('DADD', 'DMUL', 'DFMA', 'DSETP'):
+                continue
+            written, cycles, drains = set(item.d.writes), stall_of(item.word), []
+            for b in range(k + 1, min(k + 12, len(items))):
+                y = items[b]
+                reads = [(letter, role) for letter, register, role in y.d.reads if (letter, register) in written]
+                if reads:
+                    need = max(15 if letter == 'P' and (role == 'guard' or y.d.kind == 'BRU')
+                               else 8 if y.d.kind == 'FMALITE' else 9 for letter, role in reads)
+                    # A stall of one where the drain was; and where the reader is not then under
+                    # the floor (one cycle short of it), the cycles it lacks taken from the
+                    # instruction before it, which keeps one at least.
+                    short = cycles + len(drains) - need + 1
+                    before = items[b - 1]
+                    if drains and (short <= 0 or b - 1 not in drains and stall_of(before.word) - short >= 1):
+                        for j in drains:
+                            items[j].word = with_stall(items[j].word, 1)
+                        if short > 0:
+                            before.word = with_stall(before.word, stall_of(before.word) - short, machine.marked(before.d))
+                    break
+                if y.d.kind == 'BRU' and y.d.mnemonic not in ('BSSY', 'BMOV'):
+                    break
+                written -= set(y.d.writes)
+                if not written:
+                    break
+                if (y.word >> machine.USCHED) & 31 == 0:
+                    drains.append(b)
+                cycles += stall_of(y.word)
+
     def returns(self):
         return_addresses(self)
         for item in self.items:
@@ -1007,6 +1046,7 @@ def patched(control):
         'close': {'schedule': close},
         'doublesoon': {'schedule': doublesoon},
         'doubleacross': {'schedule': doubleacross},
+        'drainless': {'schedule': drainless},
         'returns': {'return_addresses': returns},
         'waitless': {'schedule': waitless},
         'unlisted': {},
@@ -1480,7 +1520,7 @@ def patched(control):
     return all_controls[control]
 
 
-CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by

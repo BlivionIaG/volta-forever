@@ -841,6 +841,15 @@ instruction that becomes several, the first gets the original's stall count
 (what it waited for, it still waits for), and the added instructions are spaced
 by the distances of `reference/distances-sm70.tsv`.
 
+A field of 0 is not a stall of no cycles: the descriptions of both instruction
+sets name it DRAIN, and the warp issues nothing after such an instruction until
+what it issued before has drained. NVIDIA's compilers give it to every `ERRBAR`
+(most of them after `MEMBAR.SC.GPU` or `MEMBAR.SC.SYS`, what `__threadfence()` and
+`__threadfence_system()` become) and, in their code for sm_70, to no other
+instruction that runs, and after it read results sooner than the distances they
+keep elsewhere (below, "A result of double precision"). The schedule counts it as
+no cycle, which only ever keeps a reader of the translation further away.
+
 
 ### Scoreboards and waits
 
@@ -908,9 +917,11 @@ An instruction of double precision (DADD, DMUL, DFMA, DSETP) names a scoreboard 
 result, and its reader waits for it. That wait is not all that Volta's own code keeps: a
 reader of such a result never comes closer than 8 cycles when it is of the same pipe (double
 or half precision), 9 otherwise, and a predicate of DSETP 15 cycles as a guard or to a branch
-(`docs/validation.md`, section 8, has the measurements). Code for sm_75 keeps the same
-distances, so its instructions are right as the compiler had them; code for sm_80 has 6 and
-14. The schedule gives these distances wherever the writer or the reader is the translation's
+(`docs/validation.md`, section 8, has the measurements), but where a drain stands between
+(above, "Stall counts"): after `MEMBAR.SC.GPU` and its `ERRBAR`, both compilers put the guard
+of a DSETP 12 to 14 cycles after it (cuSOLVER's triangular solves, and
+`tests/kernels/translate/k_fence.cu`). Code for sm_75 keeps the same distances, so its
+instructions are right as the compiler had them; code for sm_80 has 6 and 14. The schedule gives these distances wherever the writer or the reader is the translation's
 (`Machine.waited`, `distance::waited`): in a function of sm_80 code, everywhere. The schedule
 sees straight-line code, and the reader may be the first instruction where a branch goes (the
 reciprocal of a double-precision division: a DFMA, a branch five cycles later, a DMUL at its
