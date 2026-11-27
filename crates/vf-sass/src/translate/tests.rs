@@ -1690,7 +1690,8 @@ fn a_lepc_beside_an_ordinary_call_is_refused() {
     let fd = fd_from_src(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT, RET_REL]);
     let mut items = same_items(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT]);
     items[2].target = Some(0x30);
-    assert!(super::return_addr::return_addresses(&mut items, &[], &fd).is_err());
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x10 without a call after it");
 }
 
 /// `LEPC Rd` writes the pair `Rd:Rd+1` and `RET.ABS Ra` reads it: a callee that writes the
@@ -1706,7 +1707,8 @@ fn a_callee_that_writes_the_upper_half_of_the_return_address_is_not_a_pair() {
     fd.src.push(dec75.decode(RET_ABS_R128_20).expect("RET.ABS"));
     let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
     items[1].target = Some(0x20);
-    assert!(super::return_addr::return_addresses(&mut items, &[], &fd).is_err());
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
 }
 
 /// A guarded `RET.ABS` is one way out; the other falls through. A callee whose fall-through
@@ -1725,7 +1727,8 @@ fn a_guarded_return_does_not_end_the_walk_of_the_callee() {
     fd.src.push(dec75.decode(RET_REL).expect("RET.REL"));
     let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
     items[1].target = Some(0x20);
-    assert!(super::return_addr::return_addresses(&mut items, &[], &fd).is_err());
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
 }
 
 /// Without a MOV, a call whose callee does not return through the LEPC's register is refused:
@@ -1735,7 +1738,8 @@ fn a_lepc_before_a_call_that_does_not_return_through_it_is_refused() {
     let fd = fd_from_src(&[LEPC_R128, CALL_TO_NEXT, RET_REL]);
     let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
     items[1].target = Some(0x20);
-    assert!(super::return_addr::return_addresses(&mut items, &[], &fd).is_err());
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
 }
 
 /// A call without a LEPC before it keeps the rule it had: exactly one MOV of its return address
@@ -1745,7 +1749,11 @@ fn a_lepc_before_a_call_that_does_not_return_through_it_is_refused() {
 fn a_call_with_two_movs_of_its_return_address_is_refused() {
     let fd = fd_from_src(&[]);
     let mut items = same_items(&[MOV_R5_30, MOV_R5_30, CALL_TO_NEXT]);
-    assert!(super::return_addr::return_addresses(&mut items, &[], &fd).is_err());
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd).expect_err("refused");
+    assert_eq!(
+        refused.0,
+        "the return address of the call at 0x20 is not given by exactly one MOV"
+    );
 }
 
 /// The scheduler may put fillers between items: the LEPC and the call it gives the return
@@ -1757,7 +1765,11 @@ fn a_lepc_pair_is_refused_when_a_filler_separates_it() {
     let mut with_filler = same_items(&[LEPC_R128, NOP, CALL_TO_NEXT]);
     with_filler[1].origin = 0;
     with_filler[1].what = "fill";
-    assert!(super::return_addr::lepc_pairs_adjacent(&with_filler, &[(0, 16)]).is_err());
+    let refused = super::return_addr::lepc_pairs_adjacent(&with_filler, &[(0, 16)]).expect_err("refused");
+    assert_eq!(
+        refused.0,
+        "the LEPC at 0x0 and the call it gives the return address of are not adjacent after scheduling"
+    );
 }
 
 /// The checked-in LEPC test kernel (tests/kernels/translate/k_lepc.sm75.cubin, from k_lepc.cu
@@ -1824,7 +1836,7 @@ fn a_rebuilt_turing_load_names_no_batch() {
 /// The first build of the LEPC test kernel, kept as the refused case: its callee writes R5
 /// between `LEPC R4` and `RET.ABS R4`, and `LEPC Rd`/`RET.ABS Ra` are 64-bit pairs, so the
 /// upper half of the return address is not what the LEPC read. The translators refuse it (the
-/// LEPC is then not an accepted pair).
+/// LEPC is then not an accepted pair: `the_lepc_test_kernels_are_translated_as_their_cases_say`).
 #[test]
 fn the_upper_written_fixture_has_a_pair_its_callee_breaks() {
     let mut dec75 = Decoder::new(75);
@@ -1959,4 +1971,62 @@ fn the_register_of_a_lepc_pair_is_an_even_general_register_below_r254() {
         assert_eq!(refused.0, "LEPC at 0x0 without a call after it", "R{register}");
     }
     assert_eq!(through(252).expect("R252:R253 is a pair"), vec![(0, 16)]);
+}
+
+/// The LEPC test kernels of tests/kernels/translate (make_lepc_cubin.py), translated whole: the
+/// pair of k_lepc.sm75.cubin is kept, the LEPC right before the call and the callee's `RET.ABS`
+/// as they were, and each of the other cases is refused, with the reason, at its LEPC.
+#[test]
+fn the_lepc_test_kernels_are_translated_as_their_cases_say() {
+    let refused = |cubin: &[u8]| {
+        let result = translate(cubin, true).expect("a cubin");
+        assert_eq!(result.report.len(), 1);
+        result.report[0].refused.clone()
+    };
+    let cases: [(&str, &[u8]); 5] = [
+        (
+            "upper-written",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.upper-written.sm75.cubin"),
+        ),
+        (
+            "guarded-return",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.guarded-return.sm75.cubin"),
+        ),
+        (
+            "second-predicate",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.second-predicate.sm75.cubin"),
+        ),
+        (
+            "guarded-lepc",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.guarded-lepc.sm75.cubin"),
+        ),
+        (
+            "beside-call",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.beside-call.sm75.cubin"),
+        ),
+    ];
+    for (case, cubin) in cases {
+        assert_eq!(
+            refused(cubin).as_deref(),
+            Some("LEPC at 0x90 without a call after it"),
+            "{case}"
+        );
+    }
+    let pair = include_bytes!("../../../../tests/kernels/translate/k_lepc.sm75.cubin");
+    let result = translate(pair, true).expect("a cubin");
+    assert_eq!(result.report[0].refused, None);
+    let map = result.map.expect("a map");
+    let new_of = |old: u64| map.iter().filter(|entry| entry.2 == old).map(|entry| entry.1).min();
+    let (lepc, call) = (new_of(0x90).expect("the LEPC"), new_of(0xa0).expect("the call"));
+    assert_eq!(call, lepc + 16, "the LEPC right before the call");
+    let image = crate::elf::Elf::parse(&result.bytes).expect("the translation");
+    let code = &image.sections[image.section(".text.k_lepc").expect("its code")].data;
+    let word = |at: u64| u128::from_le_bytes(code[at as usize..at as usize + 16].try_into().unwrap());
+    let mut dec70 = Decoder::new(70);
+    assert_eq!(dec70.decode(word(lepc)).expect("sm_70").mnemonic, "LEPC");
+    let ret = dec70.decode(word(new_of(0x120).expect("the return"))).expect("sm_70");
+    assert_eq!(
+        (ret.name, ret.op_or(OP_RA, 255), ret.op_or(OP_RA_OFFSET, 0)),
+        ("ret__ABS", 6, 0x20)
+    );
 }
