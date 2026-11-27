@@ -62,6 +62,24 @@ registers and predicates by itself.
 **Same.** The instruction reads as the original, with a branch target moved to where its
 instruction now is.
 
+**Return addresses.** A direct call (`CALL.REL`) returns where its callee is told. The validator
+decides by its own reading of the original (nvdisasm's text, the decoder's writes, its own ways
+through the function) whether a `LEPC` immediately before the call is that place: both under no
+predicate, no branch arriving at the call, the `LEPC` writing an even pair of registers below
+R254, and every way from the callee's entry (its branches both ways, its tables, and on past a
+return under a guard or under a second predicate) coming to a `RET.ABS` of that register adding
+`0x20`, with no call, no exit, no other return, no write of either register, and nothing it
+cannot follow on the way. Such a pair stays adjacent in the result, the `LEPC` as it was. A
+`LEPC` immediately before a direct call that is not such a pair is a problem in a translated
+function (but where a call through a register follows within 15 instructions: its return address
+is the `LEPC`'s plus two numbers, checked with such calls). And a direct call that is not such a
+pair, when the instruction after it moved, must have a `MOV` of its return address that says
+where it is now; none, or one left as it was, is a problem. (Until 2026-11-27 the validator ended
+its walk of a callee at every return, took a `LEPC` beside a call that it did not find a pair
+for as an ordinary call's, and read a `MOV` of a return address left as it was as `same`: the
+translations of the pull request's earlier heads that took a pair where the callee breaks it
+passed with 0 problems.)
+
 **Ordinary registers.** The instruction reads as the original with each uniform register replaced
 by an ordinary one, always the same one, and the mnemonic without its U. An operand of two uniform
 registers (as the destination and the addend of `UIMAD.WIDE` and `UIMAD.WIDE.X`) is printed as its
@@ -332,6 +350,9 @@ with the next instruction waiting, and the distances between the steps and after
 4. **What a memory instruction reads as data, past a branch.** The rule above follows such a
    register in straight-line code only: not past a branch, nor from the end of a loop to its
    start.
+5. **A number beside a pair.** A `MOV` of the number of the instruction after a call whose
+   return address is a `LEPC` pair is not that call's return address, and may be data: that it
+   stays as it was is not checked (a number moved as a code offset moves reads as one).
 
 ## 3. Controls
 

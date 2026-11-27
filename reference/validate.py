@@ -35,6 +35,13 @@ read as its kind allows:
   instruction before, no branch of the function leads nobody knows where, and no call is
   between them.
 
+A direct call returns where its callee is told. A LEPC immediately before it is that place only
+where the validator's own walk of the original shows the pair (`lepc_pairs`): then the two stay
+adjacent in the result, the LEPC as it was. A LEPC beside a direct call that is not such a pair is
+a problem (but before a call through a register, which computes its return address from it), and
+so is a direct call that is not one whose next instruction moved while no MOV of its return
+address says where it is now.
+
 A uniform predicate may have several ordinary ones stand for it, one for each of its lives; the
 translator says which (MAP.lives, next to MAP: function, uniform predicate, ordinary predicate,
 `free` or `saved`, the offsets of the life), and what it says is checked against the lives of
@@ -353,6 +360,7 @@ def flow(texts, tables):
     for k, (t, body) in enumerate(zip(texts, bodies)):
         at = 16 * k
         always = not (t or '').startswith('@') and (re.match(r'(BRA|JMP) 0x', body) or body.startswith(('EXIT', 'RET', 'BRX', 'JMX')))
+        always = always and not SECOND_PREDICATE.match(body)
         if not always and k + 1 < len(bodies):
             leads[at].append(at + 16)
         if body.startswith(('BRX', 'JMX')):
@@ -370,6 +378,113 @@ def flow(texts, tables):
                 leads[at].append(int(m.group(0), 16))
                 inside.add(int(m.group(0), 16))
     return leads, inside, anywhere
+
+
+# A return under a second predicate besides its guard (`RET.ABS.NODEC P1, R30 0x20`): conditional,
+# as a branch is under its own.
+SECOND_PREDICATE = re.compile(r'RET(\.[A-Z]+)* !?P[0-6T], ')
+LEPC_TEXT = re.compile(r'LEPC (R\d+|RZ)$')
+RETURN_THROUGH = re.compile(r'RET\.ABS(\.NODEC)? (!?P[0-6T], )?R(\d+) 0x20$')
+LEAVING = ('BREAK', 'BRK', 'CONT', 'PEXIT', 'PRET', 'PLONGJMP', 'LONGJMP')
+
+
+def lepc_pairs(texts, decoded, tables):
+    """{index of a direct call with a LEPC immediately before it: None when the LEPC is the call's
+    return address, else why not}, by the validator's own reading of the original: nvdisasm's
+    text for what each instruction is, and its registers, guards and targets; the decoder for what
+    each writes. The translators take such a pair as the call's return address, with no number of
+    it to move; what this does not show to be a pair, they must refuse.
+
+    A pair: a LEPC and a CALL.REL, both under no predicate, that no branch skips (the call is
+    not where a branch or a meeting place leads); the LEPC writes the two registers Rd and Rd+1
+    of an even pair below R254, and the decoder says so; every way from the callee's entry, by
+    its own branches both ways, its tables and its returns under a predicate (their lanes fall
+    through), reaches a `RET.ABS` of Rd adding 0x20 and nothing else that leaves (no call, no
+    exit, no other return), writes neither register on the way (under a guard or not), and is
+    followed everywhere: a branch through a register without a listed table, or a place outside
+    the function, is not. (Until 2026-11-27 the validator ended this walk at every return and
+    said nothing of a LEPC whose call it did not take as a pair: the translators' own walk was
+    the only one.)"""
+    n = len(texts)
+    bodies = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in texts]
+    def target_of(k):
+        m = HEX.search(bodies[k])
+        if m is None or int(m.group(0), 16) % 16 or not 0 <= int(m.group(0), 16) < 16 * n:
+            return None
+        return int(m.group(0), 16) // 16
+    meets = sorted({target_of(k) for k in range(n) if bodies[k].startswith(('BSSY', 'PBK', 'SSY', 'PCNT'))} - {None})
+    entered = set(meets)
+    for k in range(n):
+        if bodies[k].startswith(('BRA', 'JMP')) and target_of(k) is not None:
+            entered.add(target_of(k))
+        if 16 * k in tables:
+            entered.update(t // 16 for t in tables[16 * k])
+
+    def why_not(i):
+        lepc, call = texts[i - 1], texts[i]
+        if lepc.startswith('@'):
+            return 'the LEPC is under a guard'
+        m = re.match(r'LEPC R(\d+)$', lepc)
+        if m is None:
+            return 'the LEPC writes RZ'
+        rd = int(m.group(1))
+        if rd % 2 or rd >= 254:
+            return 'R%d is not the first of an even pair of registers below R254' % rd
+        pair = {r for l, r in decoded[i - 1].writes if l == 'R' and r != 255} if decoded[i - 1] is not None else set()
+        if pair != {rd, rd + 1}:
+            return 'the LEPC is not read as writing R%d and R%d' % (rd, rd + 1)
+        if call.startswith('@') or not re.match(r'CALL\.REL(\.NOINC)? 0x[0-9a-f]+$', call):
+            return 'the call is under a predicate'
+        if i in entered:
+            return 'a branch arrives at the call, past the LEPC'
+        start = target_of(i)
+        if start is None:
+            return 'the call goes outside the function'
+        seen, work, rets = set(), [start], 0
+        while work:
+            k = work.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            t, b = texts[k], bodies[k]
+            if t is None or decoded[k] is None:
+                return 'the callee has at 0x%x an instruction that is not read' % (16 * k)
+            if b.startswith(('CALL', 'JCAL')):
+                return 'the callee calls at 0x%x' % (16 * k)
+            if b.startswith('EXIT'):
+                return 'the callee exits at 0x%x' % (16 * k)
+            if b.startswith(('JMX', 'JMP', 'BRXU', 'JMXU', 'RTT')) or (b.startswith('BRX') and 16 * k not in tables):
+                return 'the callee leaves at 0x%x by a way that is not followed: `%s`' % (16 * k, t)
+            written = {r for l, r in decoded[k].writes if l == 'R'} & pair
+            if written:
+                return 'the callee writes R%d, half of the return address, at 0x%x: `%s`' % (min(written), 16 * k, t)
+            after = [k + 1] if k + 1 < n else []
+            if b.startswith('RET'):
+                m = RETURN_THROUGH.match(b)
+                if m is None or int(m.group(3)) != rd:
+                    return 'the callee returns at 0x%x by `%s`, not by RET.ABS R%d 0x20' % (16 * k, t, rd)
+                rets += 1
+                if not t.startswith('@') and m.group(2) is None:
+                    continue
+                work += after                 # a return under a predicate: the other lanes go on
+            elif b.startswith('BRA'):
+                to = target_of(k)
+                if to is None:
+                    return 'the callee branches at 0x%x outside the function' % (16 * k)
+                work += [to] if not t.startswith('@') and re.match(r'BRA(\.U)? 0x[0-9a-f]+$', b) else after + [to]
+            elif b.startswith('BRX'):
+                places = tables[16 * k]
+                if any(p % 16 or not 0 <= p < 16 * n for p in places):
+                    return 'the callee branches at 0x%x outside the function' % (16 * k)
+                work += [p // 16 for p in places] + ([] if not t.startswith('@') else after)
+            elif b.startswith(LEAVING):
+                work += after + meets
+            else:
+                work += after
+        return None if rets else 'the callee reaches no return'
+
+    return {i: why_not(i) for i in range(1, n)
+            if bodies[i].startswith('CALL.REL') and texts[i - 1] is not None and LEPC_TEXT.match(bodies[i - 1])}
 
 
 def completed(chart, texts, leads, anywhere):
@@ -493,6 +608,10 @@ def register_lives(mc, code, texts75, tables, problems=None, name=''):
         return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
                 and (ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0)))
 
+    def _unconditional(d):
+        # (Nor under a second predicate: a return under one is a conditional return.)
+        return _unguarded(d) and d.ops.get('Pp', 7) == 7 and not d.ops.get('Pp@not', 0)
+
     # Build successor relation for register liveness.
     # Collect meeting places (targets of BSSY, PBK, SSY, PCNT).
     meets = set()
@@ -515,6 +634,7 @@ def register_lives(mc, code, texts75, tables, problems=None, name=''):
             succ[i] = [] if ug else after
             continue
         if m == 'RET':
+            ug = _unconditional(d)
             if d.c.name == 'ret__REL':
                 # Return within the section: goes to after each CALL.REL.
                 targets = [j + 1 for j in range(n) if decoded[j].c.name.startswith('call_rel') and j + 1 < n]
@@ -591,21 +711,15 @@ def register_lives(mc, code, texts75, tables, problems=None, name=''):
             branch_targets.update(succ[x])
     # First pass: identify exact calls and build routine-to-returns map.
     routine_returns = collections.defaultdict(list)       # {routine target: [return instructions]}
+    # A LEPC immediately before a direct call gives it its return address where `lepc_pairs`
+    # shows the pair: the callee returns to the instruction after the call (a LEPC beside a call
+    # that is not a pair is a problem of its own, in main).
+    lepc_of = lepc_pairs(texts75, decoded, tables)
     for i in range(n):
         d = decoded[i]
         if not d.c.name.startswith(('call', 'jcal')):
             continue
         if d.c.name.startswith('call_rel'):
-            # An adjacent LEPC gives this call its return address (what the translator links):
-            # the callee must return through the LEPC's register with RET.ABS, and a branch may
-            # not arrive at the call (it would skip the LEPC whose value the callee uses).
-            lepc_reg = None
-            if i > 0:
-                prev = (texts75[i - 1] or '')
-                prev_body = prev.split(' ', 1)[1] if prev.startswith('@') else prev
-                m_lepc = re.match(r'LEPC R(\d+)$', prev_body)
-                if m_lepc is not None and decoded[i - 1].mnemonic == 'LEPC':
-                    lepc_reg = int(m_lepc.group(1))
             body_text = (texts75[i] or '').split(' ', 1)[1] if (texts75[i] or '').startswith('@') else (texts75[i] or '')
             m_hex = HEX.search(body_text)
             if not m_hex:
@@ -678,27 +792,13 @@ def register_lives(mc, code, texts75, tables, problems=None, name=''):
                 for t in succ[k]:
                     if t in body:
                         continue
-                    if dk.mnemonic == 'RET':
-                        continue          # RET ends the walk
+                    if dk.mnemonic == 'RET' and (t != k + 1 or _unconditional(dk)):
+                        continue          # RET ends the walk (but for the lanes of a guarded one, which go on)
                     if 0 <= t < n:
                         work.append(t)
-            # The LEPC's register is the callee's return address when the callee's RETs are
-            # RET.ABS on it and nothing of the callee writes it (a routine that calls others is
-            # not checked here: those calls may write the register; it must save and restore it
-            # around them, which this does not follow).
-            lepc_ok = False
-            if lepc_reg is not None and simple:
-                rets = [decoded[k] for k in body if decoded[k].mnemonic == 'RET']
-                written = any(any(l == 'R' and r != 255 and r in (lepc_reg, lepc_reg + 1) for l, r in decoded[k].writes) for k in body)
-                returns_via_lepc = bool(rets) and not written and all(
-                    r.c.name in ('ret__ABS', 'ret__ABS_UR') and r.ops.get('Ra') == lepc_reg
-                    and r.ops.get('Ra_offset') == 0x20 for r in rets)
-                if returns_via_lepc and i in branch_targets and problems is not None:
-                    problems.append('%s+0x%x: a branch arrives at a call whose callee returns through R%d, the register of the LEPC before it, so a path skips the LEPC' % (name[:40], 16 * i, lepc_reg))
-                # When the callee does not return through the LEPC's register, the call is an
-                # ordinary one: its return address is a MOV (the translator's rule), and the
-                # LEPC before it is not this call's. Nothing is wrong with the pair as such.
-                lepc_ok = returns_via_lepc and i not in branch_targets
+            # The LEPC's register is the callee's return address when `lepc_pairs` shows the pair
+            # (a callee that calls others is not one: those calls may write the register).
+            lepc_ok = simple and i in lepc_of and lepc_of[i] is None
             # Check exact: all RET.REL name mov_reg (or a copy of it), nothing
             # writes mov_reg, no calls. A RET.REL may name R' where the last write
             # of R' before the RET in a straight line is `MOV R', mov_reg`; if the
@@ -988,6 +1088,7 @@ def register_lives(mc, code, texts75, tables, problems=None, name=''):
                 continue
             body.add(k)
             if decoded[k].mnemonic == 'RET':
+                work += [k + 1] if k + 1 < n and not _unconditional(decoded[k]) else []
                 continue
             for t in succ[k]:
                 if 0 <= t < n:
@@ -1104,6 +1205,10 @@ def predicate_lives(mc, code, texts75, tables):
         return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
                 and (ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0)))
 
+    def _unconditional(d):
+        # (Nor under a second predicate: a return under one is a conditional return.)
+        return _unguarded(d) and d.ops.get('Pp', 7) == 7 and not d.ops.get('Pp@not', 0)
+
     reads_raw = [pred_reads(i) for i in range(n)]
     writes_raw = [pred_writes(i) for i in range(n)]
 
@@ -1130,6 +1235,7 @@ def predicate_lives(mc, code, texts75, tables):
             succ[i] = [] if ug else after
             continue
         if m == 'RET':
+            ug = _unconditional(d)
             if d.c.name == 'ret__REL':
                 targets = [j + 1 for j in range(n) if decoded[j].c.name.startswith('call_rel') and j + 1 < n]
                 succ[i] = ([] if ug else after) + targets
@@ -1265,7 +1371,7 @@ def predicate_lives(mc, code, texts75, tables):
                 for t in succ[k]:
                     if t in body_set:
                         continue
-                    if dk.mnemonic == 'RET':
+                    if dk.mnemonic == 'RET' and (t != k + 1 or _unconditional(dk)):
                         continue
                     if 0 <= t < n:
                         work.append(t)
@@ -1384,6 +1490,7 @@ def predicate_lives(mc, code, texts75, tables):
                 continue
             body_set.add(k)
             if decoded[k].mnemonic == 'RET':
+                work += [k + 1] if k + 1 < n and not _unconditional(decoded[k]) else []
                 continue
             for t in succ[k]:
                 if 0 <= t < n:
@@ -2960,6 +3067,8 @@ def compute_r1_depth(mc, original_code, texts75, tables):
         if m == 'EXIT':
             succ[i] = [] if ug else after
         elif m == 'RET':
+            # (A return under a second predicate is a conditional return.)
+            ug = ug and ops.get('Pp', 7) == 7 and not ops.get('Pp@not', 0)
             if d.c.name == 'ret__REL':
                 targets = [j + 1 for j in range(n) if decoded[j] is not None and decoded[j].c.name.startswith('call_rel') and j + 1 < n]
                 succ[i] = ([] if ug else after) + targets
@@ -3435,23 +3544,49 @@ def main():
         for new, old, what in listing:
             new_of.setdefault(old, new)
         new_of[len(a.data)] = len(b.data)
-        # A direct call whose return address is the program counter of the LEPC immediately
-        # before it: both move with the code, so they must stay adjacent in the result (the
-        # callee returns to what follows the call, and the LEPC's value is the call's address).
-        for k in range(len(ta) - 1):
-            first = (ta[k] or '')
-            second = (ta[k + 1] or '')
-            first = first.split(' ', 1)[1] if first.startswith('@') else first
-            second = second.split(' ', 1)[1] if second.startswith('@') else second
-            if re.match(r'LEPC R\d+$', first) and second.startswith('CALL.REL'):
-                old = 16 * k
+        # The direct calls, by the validator's own reading of the original (`lepc_pairs`). A
+        # LEPC immediately before one is its return address where the pair holds: both move with
+        # the code, so they must stay adjacent in the result, the LEPC as it was (the callee
+        # returns to what follows the call, and the LEPC's value is the call's address). A LEPC
+        # beside a call that is not a pair is a problem, whatever the translation made of the
+        # call: the translators refuse it (but where a call through a register follows within
+        # 15 instructions, whose return address is computed from the LEPC: checked below with
+        # such calls). And a direct call that is not a pair returns where a MOV of the number of
+        # the instruction after it says: where that instruction moved, one such MOV must say
+        # where it is now. (Until 2026-11-27 a MOV left as it was read as `same`, and a LEPC
+        # beside a call that is not a pair was taken for an ordinary call's: a translation that
+        # took a pair where its callee breaks it passed, its return address stale.)
+        decoded75 = [mc.decode(75, int.from_bytes(a.data[x:x + 16], 'little')) for x in range(0, len(a.data) - 15, 16)]
+        bodies75 = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in ta]
+        bodies70 = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in tb]
+        pairs_of = lepc_pairs(ta, decoded75, tables.get(name, {}))
+        for k, why in sorted(pairs_of.items()):
+            old = 16 * (k - 1)
+            if why is None:
                 if new_of.get(old, -1) + 16 != new_of.get(old + 16, -2):
                     problems.append('%s+0x%x: the LEPC and the call it gives the return address of are not adjacent in the result' % (name[:40], old))
-                else:
-                    moved_text = tb[new_of[old] // 16] or ''
-                    moved_text = moved_text.split(' ', 1)[1] if moved_text.startswith('@') else moved_text
-                    if moved_text != first:
-                        problems.append('%s+0x%x: the LEPC of the call is not the instruction it was (the callee returns through its register)' % (name[:40], old))
+                elif bodies70[new_of[old] // 16] != bodies75[k - 1]:
+                    problems.append('%s+0x%x: the LEPC of the call is not the instruction it was (the callee returns through its register)' % (name[:40], old))
+            elif not any(bodies75[j].startswith('CALL.ABS') for j in range(k, min(k + 15, len(ta)))):
+                problems.append('%s+0x%x: the LEPC before the call at 0x%x is not its return address (%s), and the function is translated' % (
+                    name[:40], old, 16 * k, why))
+        numbers_of = collections.defaultdict(list)       # {number: [where a MOV of it is]}
+        for j, body in enumerate(bodies75):
+            m = re.match(r'(?:MOV|IMAD\.MOV\.U32) R\d+, (?:RZ, RZ, )?(0x[0-9a-f]+)$', body)
+            if m:
+                numbers_of[int(m.group(1), 16)].append(j)
+        for k, body in enumerate(bodies75):
+            back = 16 * k + 16
+            if not body.startswith('CALL.REL') or pairs_of.get(k, '') is None or new_of.get(back) == back:
+                continue
+            movs = numbers_of.get(back, [])
+            said = [j for j in movs if re.search(r', 0x%x$' % new_of[back], bodies70[new_of[16 * j] // 16])]
+            if not movs:
+                problems.append('%s+0x%x: the call is not a pair, no MOV gives its return address 0x%x, and the instruction after it is at 0x%x in the result' % (
+                    name[:40], 16 * k, back, new_of[back]))
+            elif not said:
+                problems.append('%s+0x%x: the return address of the call is left at 0x%x by the MOV at 0x%x, and the instruction after the call is at 0x%x in the result' % (
+                    name[:40], 16 * k, back, 16 * movs[0], new_of[back]))
         place, highest, pool = {}, 0, set()
         borrowed_regs = set()           # registers <= highest that the translation uses (homes and pool)
         # The ordinary predicate an instruction has for a uniform one: {(uniform predicate, old
