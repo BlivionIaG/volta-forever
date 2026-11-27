@@ -2350,6 +2350,14 @@ class Function:
         return word
 
     # ---- return addresses ----------------------------------------------------------------------------------
+    def lepc_premise(self, lepc, call):
+        """What a LEPC and the direct call after it must be for the callee to be asked whether
+        the LEPC is the call's return address: both under no predicate. A guarded LEPC leaves its
+        register as it was in the lanes it skips, which then call with something else there; a
+        call under a guard or under its second predicate is not made in some lanes, which go on
+        past it."""
+        return pairing.unconditional(lepc) and pairing.unconditional(call)
+
     def callee_returns_through_lepc(self, flow, target, register):
         """Whether every RET the callee can reach is RET.ABS on `register`, adding 0x20 (the
         call is two instructions after the LEPC), and nothing of the callee writes `register`.
@@ -2431,7 +2439,7 @@ class Function:
         if flow is not None and flow.known:
             for k in lepc_links:
                 item = items[k + 1]
-                if item.target is not None and self.callee_returns_through_lepc(
+                if self.lepc_premise(items[k].d, item.d) and item.target is not None and self.callee_returns_through_lepc(
                         flow, item.target // 16, items[k].d.ops['Rd']):
                     accepted_lepc.add(k)
                     accepted_call.add(k + 1)

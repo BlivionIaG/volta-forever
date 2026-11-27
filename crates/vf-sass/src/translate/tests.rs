@@ -1914,3 +1914,27 @@ fn a_return_under_a_second_predicate_falls_through_in_the_lives_of_predicates() 
     assert_eq!(lives(&[with_operand(RET_ABS_R128_20, OP_PP, 1), NOP])[0], vec![1]);
     assert_eq!(lives(&[with_operand(RET_REL, OP_PP, 1), NOP])[0], vec![1]);
 }
+
+/// A LEPC under a guard is not the return address of the call after it: the lanes it skips
+/// call with whatever its register held before, and the callee returns through that. Nor is a
+/// LEPC before a call under a guard or under its second predicate: the lanes that do not call
+/// go on past the call. Each callee returns through the pair, and each is refused, with the
+/// reason. (Seen to fail without the premise: all four were taken as pairs.)
+#[test]
+fn a_guarded_lepc_or_call_is_not_a_pair() {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_PP};
+    let cases = [
+        ("@P0 LEPC", with_operand(LEPC_R128, OP_PG, 0), CALL_TO_NEXT),
+        ("@!PT LEPC", with_operand(LEPC_R128, OP_PG_AT_NOT, 1), CALL_TO_NEXT),
+        ("@P0 CALL.REL", LEPC_R128, with_operand(CALL_TO_NEXT, OP_PG, 0)),
+        ("CALL.REL P0", LEPC_R128, with_operand(CALL_TO_NEXT, OP_PP, 0)),
+    ];
+    for (what, lepc, call) in cases {
+        let refused = a_lepc_before_a_call(lepc, call, &[RET_ABS_R128_20]).expect_err(what);
+        assert_eq!(refused.0, "LEPC at 0x0 without a call after it", "{what}");
+    }
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[RET_ABS_R128_20]).expect("a pair"),
+        vec![(0, 16)]
+    );
+}

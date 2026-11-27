@@ -60,14 +60,11 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
             if !d.name.starts_with("call_rel") {
                 continue;
             }
+            let lepc = items[k - 1].d.as_ref().unwrap();
             let pair = flow.known
+                && lepc_premise(lepc, d)
                 && items[k].target.is_some_and(|target| {
-                    callee_returns_through_lepc(
-                        src,
-                        flow,
-                        (target / 16) as usize,
-                        items[k - 1].d.as_ref().unwrap().op_or(OP_RD, 255),
-                    )
+                    callee_returns_through_lepc(src, flow, (target / 16) as usize, lepc.op_or(OP_RD, 255))
                 });
             if pair {
                 accepted_lepc.insert(k - 1);
@@ -270,6 +267,14 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
     }
 
     Ok((relocate, lepc_pairs))
+}
+
+/// What a LEPC and the direct call after it must be for the callee to be asked whether the
+/// LEPC is the call's return address: both under no predicate. A guarded LEPC leaves its
+/// register as it was in the lanes it skips, which then call with something else there; a call
+/// under a guard or under its second predicate is not made in some lanes, which go on past it.
+fn lepc_premise(lepc: &crate::decode::Decoded, call: &crate::decode::Decoded) -> bool {
+    crate::pairing::unconditional(lepc) && crate::pairing::unconditional(call)
 }
 
 /// Whether every RET the callee can reach is `RET.ABS` on `register`, adding 0x20 (the call is
