@@ -34,6 +34,9 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 one, and the reader is brought one cycle under that distance if it is not
                 already (from the instruction before it): what the validator lets pass after a
                 drain, it must not let pass without one, wait for a scoreboard or not
+    undrained   where the schedule needs cycles after an instruction that drains (ERRBAR), they
+                are a stall of it, which then no longer drains (as until 2026-11-27: PyTorch's
+                `c10d::cuda::detail::kernel_barrier`)
     returns     a number that makes a return address is off by one instruction
     waitless    what an instruction waited for, the first instruction of what it became does not
                 wait for (ULDC lost its wait that way until a review found it)
@@ -737,6 +740,17 @@ def patched(control):
                     drains.append(b)
                 cycles += stall_of(y.word)
 
+    def undrained(self, k, cycles, inserted):
+        # Function.delay as it was until 2026-11-27: the cycles on the item, whatever its field.
+        item = self.items[k]
+        take = min(15 - stall_of(item.word), cycles)
+        item.word = with_stall(item.word, stall_of(item.word) + take, machine.marked(item.d))
+        left = cycles - take
+        while left > 0:
+            inserted.append((k, with_stall(machine.NOP, min(15, left))))
+            left -= min(15, left)
+        return cycles
+
     def returns(self):
         return_addresses(self)
         for item in self.items:
@@ -1047,6 +1061,7 @@ def patched(control):
         'doublesoon': {'schedule': doublesoon},
         'doubleacross': {'schedule': doubleacross},
         'drainless': {'schedule': drainless},
+        'undrained': {'delay': undrained},
         'returns': {'return_addresses': returns},
         'waitless': {'schedule': waitless},
         'unlisted': {},
@@ -1520,7 +1535,7 @@ def patched(control):
     return all_controls[control]
 
 
-CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'undrained', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by

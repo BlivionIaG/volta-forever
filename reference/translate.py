@@ -33,7 +33,7 @@ import elf
 import ampere
 import machine as MC
 import pairing
-from machine import ZERO, USCHED, WRITE_BARRIER, READ_BARRIER, WAIT, REUSE, NOP, marked, stall_of, with_stall
+from machine import ZERO, USCHED, WRITE_BARRIER, READ_BARRIER, WAIT, REUSE, NOP, drains, marked, stall_of, with_stall
 
 
 class Refused(Exception):
@@ -2629,7 +2629,12 @@ class Function:
                     break
                 named = {(items[j].word >> WRITE_BARRIER) & 7, (items[j].word >> READ_BARRIER) & 7} - {7}
                 if (items[j].changed or items[k].changed or items[j].says) and any(mask >> s & 1 for s in named):
-                    items[k - 1].word = with_stall(items[k - 1].word, stall_of(items[k - 1].word) + 2 - distance, marked(items[k - 1].d))
+                    # (On the instruction before the wait; before that one where it drains: an
+                    # ERRBAR keeps its field, `delay`.)
+                    m = k - 1
+                    while m > j and drains(items[m].word):
+                        m -= 1
+                    items[m].word = with_stall(items[m].word, stall_of(items[m].word) + 2 - distance, marked(items[m].d))
                     break
 
     def goes_on(self, a):
@@ -2692,11 +2697,16 @@ class Function:
 
     def delay(self, k, cycles, inserted):
         """Make what follows item `k` start `cycles` later: a longer stall on it, and instructions
-        that do nothing but wait after it when a stall cannot hold it all."""
+        that do nothing but wait after it when a stall cannot hold it all. An instruction that
+        drains (`drains`: ERRBAR) keeps its field, and the cycles are all in instructions that
+        do nothing after it: NVIDIA's code has no ERRBAR that does not drain. (Until 2026-11-27
+        its field was made a stall: after MEMBAR.ALL.SYS, an ERRBAR before a store that the
+        translation rewrote no longer drained, in PyTorch's `c10d::cuda::detail::kernel_barrier`.)"""
         item = self.items[k]
-        room = 15 - stall_of(item.word)
+        room = 0 if drains(item.word) else 15 - stall_of(item.word)
         take = min(room, cycles)
-        item.word = with_stall(item.word, stall_of(item.word) + take, marked(item.d))
+        if take:
+            item.word = with_stall(item.word, stall_of(item.word) + take, marked(item.d))
         left = cycles - take
         while left > 0:
             step = min(15, left)

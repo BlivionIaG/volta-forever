@@ -219,6 +219,15 @@ fn stall_of(word: u128) -> u32 {
     ((word >> USCHED) & 15) as u32
 }
 
+/// The scheduling field of `word` is 0, which is not a stall of no cycles: the descriptions of
+/// both instruction sets call it DRAIN (nothing issues after the instruction until what was
+/// issued before has drained). Every ERRBAR of NVIDIA's code has it; in its code for sm_70, no
+/// other instruction but the padding after the end of a function. Port of `machine.drains`.
+#[inline]
+fn drains(word: u128) -> bool {
+    (word >> USCHED) & 31 == 0
+}
+
 #[inline]
 /// `word` with a stall of `stall` cycles, keeping how it ends its group when it can.
 ///

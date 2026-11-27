@@ -49,7 +49,7 @@ if [ -z "${SUMMARY_ONLY:-}" ]; then
 if [ $# -eq 0 ]; then
     set -- "$W"/tests/kernels/translate/*.sm75.cubin "$W/tests/kernels/translate/triton_add.sm_75.cubin" \
         "$W"/tests/kernels/k_{tensor,pairs,groups,kept,stored}.135.sm75.cubin
-    for n in 0097 0142 0150 0158 0161 0175 0176 0255 0382 0433 0434 0439 0442 0445 0448 0467 0469; do
+    for n in 0097 0142 0150 0155 0158 0161 0175 0176 0255 0382 0433 0434 0439 0442 0445 0448 0467 0469; do
         [ -f "$TORCH/$n.sm_75.cubin" ] && set -- "$@" "$TORCH/$n.sm_75.cubin"
     done
     # (Marks of register reuse that name a batch; relocations on code; within a kernel's own

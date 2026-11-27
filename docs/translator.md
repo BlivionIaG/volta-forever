@@ -848,7 +848,13 @@ what it issued before has drained. NVIDIA's compilers give it to every `ERRBAR`
 `__threadfence_system()` become) and, in their code for sm_70, to no other
 instruction that runs, and after it read results sooner than the distances they
 keep elsewhere (below, "A result of double precision"). The schedule counts it as
-no cycle, which only ever keeps a reader of the translation further away.
+no cycle, which only ever keeps a reader of the translation further away, and
+never changes it: the cycles that it needs after an instruction that drains are
+instructions that do nothing after it. (Until 2026-11-27 they were a stall of it,
+which then no longer drained: at the default, in 177 functions of the held-out
+corpus, most of them cuDNN's convolutions, whose `ERRBAR` after `MEMBAR.ALL.GPU`
+comes before the store of a semaphore that the translation rewrites, and in
+PyTorch's `c10d::cuda::detail::kernel_barrier`, after `MEMBAR.ALL.SYS`.)
 
 
 ### Scoreboards and waits

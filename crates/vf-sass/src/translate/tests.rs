@@ -74,6 +74,10 @@ fn items_of(list: &[Given]) -> Vec<Item> {
             let word = match name {
                 "BRA" => 0x000fc200038000000000000000007947,
                 "BRA P3" => 0x000fc200018000000000000000007947,
+                // (And these two as NVIDIA's compiler has them for sm_70: MEMBAR.SC.GPU with a
+                // stall of five, ERRBAR with its field of 0.)
+                "MEMBAR.SC.GPU" => 0x000fca00000020000000000000007992,
+                "ERRBAR" => 0x000fc0000000000000000000000079ab,
                 _ => assemble::assemble(name, &operands).expect(name),
             };
             let mut item = Item::new(word, i, what, changed);
@@ -233,6 +237,64 @@ fn the_schedule_goes_on_through_a_label() {
     ]));
     super::schedule::schedule(&mut items, &[]).unwrap();
     assert_eq!(stalls(&items)[..2], [1, 3]);
+}
+
+/// An ERRBAR keeps its scheduling field of 0, DRAIN (every ERRBAR of NVIDIA's code drains):
+/// the cycles that a rewritten store after it needs from the instruction that gives it its
+/// address are in an instruction that does nothing after the ERRBAR, not a stall of it; and a
+/// wait after it that needs two cycles from what names its scoreboard gets them before it.
+/// (Until 2026-11-27 both became a stall of the ERRBAR, which then no longer drained: PyTorch's
+/// `c10d::cuda::detail::kernel_barrier`, MEMBAR.ALL.SYS / ERRBAR / ST.E.STRONG.SYS.)
+#[test]
+fn an_errbar_keeps_its_drain() {
+    use crate::generated::special::{READ_BARRIER, WAIT};
+    let mut items = items_of(&[
+        ("mov__RCR_RC", &[("Rd", 12)], "constant", true),
+        ("MEMBAR.SC.GPU", &[], "same", false),
+        ("ERRBAR", &[], "same", false),
+        ("stg__sImmOffset", &[("Ra", 12), ("Rb", 0)], "on", true),
+        ("nop_", &[], "same", false),
+    ]);
+    assert!(drains(items[2].word));
+    super::schedule::schedule(&mut items, &[]).unwrap();
+    assert!(
+        drains(items[2].word),
+        "the ERRBAR no longer drains: field {}",
+        stall_of(items[2].word)
+    );
+    assert_eq!(items[3].what, "wait");
+    let stg = items.iter().position(|item| item.what == "on").unwrap();
+    let cycles: u32 = items[..stg].iter().map(|item| stall_of(item.word)).sum();
+    let need = crate::distance::least(
+        LETTER_R,
+        0,
+        items[0].d.as_ref().unwrap(),
+        items[stg].d.as_ref().unwrap().kind,
+    );
+    assert!(
+        cycles >= need,
+        "{cycles} cycles from the MOV to the store, {need} needed"
+    );
+    // A wait one cycle after the instruction that names its scoreboard, with an ERRBAR between.
+    let mut items = items_of(&[
+        ("stg__sImmOffset", &[("Ra", 12), ("Rb", 0)], "on", true),
+        ("ERRBAR", &[], "same", false),
+        ("mov__RCR_RC", &[("Rd", 0)], "same", false),
+        ("nop_", &[], "same", false),
+    ]);
+    items[0].word = (items[0].word & !(7u128 << READ_BARRIER)) | (0u128 << READ_BARRIER);
+    items[2].word |= 1u128 << WAIT;
+    super::schedule::schedule(&mut items, &[]).unwrap();
+    assert!(
+        drains(items[1].word),
+        "the ERRBAR no longer drains: field {}",
+        stall_of(items[1].word)
+    );
+    assert!(
+        stall_of(items[0].word) >= 2,
+        "the store names the scoreboard {} cycle before the wait",
+        stall_of(items[0].word)
+    );
 }
 
 /// A function with matrix loads and no product has the lane and the eight registers to

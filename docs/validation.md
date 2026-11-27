@@ -310,6 +310,14 @@ with the next instruction waiting, and the distances between the steps and after
   control `rebatched` is for this.)
 - A predicate given back from a register of the translation comes nine cycles or more after the
   instructions before it, in straight-line code, that read that predicate.
+- An instruction of the original whose scheduling field is 0, DRAIN (nothing issues after it
+  until what was issued before has drained: every `ERRBAR` of NVIDIA's code, section 8), drains
+  in the translation too. (Until 2026-11-27 the schedule made a stall of it where it needed
+  cycles after it, and nothing looked: at the default, 177 `ERRBAR`s of 177 functions in 75
+  cubins of the held-out corpus, 71 of them cuDNN's, and three in PyTorch's
+  `c10d::cuda::detail::kernel_barrier`, after `MEMBAR.ALL.SYS` and before the store of the
+  barrier's flag, which the translation rewrites. Control `undrained`, the schedule as it was:
+  objected to in PyTorch's cubin.)
 - After the last step of a product, eight cycles pass before anything but another product reads
   its result (thirteen for accumulators in halves), and the steps of a product are as far apart
   as its recipe has them.
@@ -357,7 +365,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 126
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 127
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -379,8 +387,8 @@ the controls need), 2026-11-23:
 
 Eighty minutes with 24 processes.
 
-Of the thirteen controls written since, three are in section 8 (`doublesoon`, `doubleacross`,
-`drainless`), and one is `rebatched` (section 2, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
+Of the fourteen controls written since, three are in section 8 (`doublesoon`, `doubleacross`,
+`drainless`), and two are in section 2 (`rebatched` and `undrained`, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
 registers"; pull request #15): `unpaired` gives the upper half of a 64-bit uniform operand
 another register than the one above its lower half's, and `misruled` alters by one the immediate
 of the first instruction of a function that a rule translates to ordinary registers. At the
@@ -1397,7 +1405,7 @@ What was done:
   55,785; readers come there as little as one cycle after the instruction that waits, 3,176
   of them, and still 15 cycles after the `DSETP`). So a path of the rule now ends at an
   `ERRBAR` whose field is DRAIN, and a wait does not end it. The four cubins are at 0 problems;
-  their translations are those of 0.1.5 and 0.1.6, byte for byte. Control `drainless` (the
+  their translations are those of every release, 0.1.0 to 0.1.6, byte for byte. Control `drainless` (the
   drain made a stall of one, and the reader brought one cycle under 15 where it was not
   already): objected to in `k_fence.sm75.cubin` and in cuSOLVER's cubin; not objected to under a
   rule that lets a wait for the scoreboard end a path, nor under one that ends it at any

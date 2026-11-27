@@ -4053,6 +4053,16 @@ def main():
                     say(part, old, w, 'names another batch than the instruction (%s, and %s)' % (named, has))
                 elif w not in OWN and has != 0:
                     say(part, old, w, 'names a batch (%s), which nothing that the translation adds does' % has)
+            # An instruction whose scheduling field is 0 drains (DRAIN: nothing issues after it
+            # until what was issued before has drained; every ERRBAR of NVIDIA's code has it): so
+            # does the first instruction of what it became, whatever the schedule needed after it.
+            # (Until 2026-11-27 the schedule made a stall of it where it put cycles on the
+            # instruction before a rewritten one: an ERRBAR after MEMBAR.ALL.SYS in PyTorch.)
+            if (int.from_bytes(a.data[old:old + 16], 'little') >> USCHED) & 31 == 0:
+                first = int.from_bytes(b.data[parts[0][0]:parts[0][0] + 16], 'little')
+                kinds['(schedule) instructions of the program that drain (ERRBAR), kept so'] += 1
+                if (first >> USCHED) & 31 != 0:
+                    say(parts[0][0], old, whats[0], 'does not drain (its scheduling field is %d), where the original has 0, DRAIN' % ((first >> USCHED) & 31))
             if whats[0].startswith('whole row'):
                 # A matrix load done as whole rows (docs/pairs.md, sections 2, 4 and 5): what its
                 # instructions load, run on the 32 lanes, is the rows of the design for an A or a
