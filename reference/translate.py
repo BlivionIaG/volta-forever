@@ -1110,14 +1110,15 @@ class Function:
             if d.mnemonic == 'EXIT' and unguarded:
                 falls = False
             elif name == 'ret__REL':
-                falls, target = not unguarded, None
+                # (A return under its second predicate is a conditional one: `unconditional`.)
+                falls, target = not pairing.unconditional(d), None
                 successors[i] += returns_to
             elif name == 'brx_' and 16 * i in self.tables:
                 # To one of the places its table lists.
                 falls, target = not unguarded, None
                 successors[i] += [t // 16 for t in self.tables[16 * i] if t % 16 == 0 and 0 <= t < 16 * n]
             elif d.mnemonic == 'RET' or d.mnemonic in ('BRX', 'JMX', 'JMP'):
-                falls, ends[i] = not unguarded, everything
+                falls, ends[i] = not (pairing.unconditional(d) if d.mnemonic == 'RET' else unguarded), everything
                 target = None
             elif d.mnemonic == 'BRA' and unguarded and true('Pp') and not ops.get('cond'):
                 # (BRA.DIV and BRA.CONV go by whether the threads of the warp are together: the
@@ -2370,10 +2371,10 @@ class Function:
                 if d.c.name not in ('ret__ABS', 'ret__ABS_UR') or d.ops.get('Ra') != register or d.ops.get('Ra_offset') != 0x20:
                     return False
                 rets += 1
-                if pairing.unguarded(d):
+                if pairing.unconditional(d):
                     continue
                 # A guarded return is one way out; the other falls through, and must be a way
-                # back through the pair too.
+                # back through the pair too. So is a return under its second predicate.
             # LEPC Rd writes the pair Rd:Rd+1, and RET.ABS Ra reads the pair: a write of either
             # half between them makes the return address wrong.
             if any(l == 'R' and r != 255 and (r == register or r == register + 1) for l, r in d.writes):

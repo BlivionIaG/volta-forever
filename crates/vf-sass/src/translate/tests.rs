@@ -1860,3 +1860,57 @@ fn the_upper_written_fixture_has_a_pair_its_callee_breaks() {
         register + 1
     );
 }
+
+/// The translation of `lepc` immediately before a direct call `call` whose callee, right after
+/// the call, is `callee`: what `return_addresses` says.
+fn a_lepc_before_a_call(lepc: u128, call: u128, callee: &[u128]) -> Result<Vec<(u64, u64)>, Refused> {
+    let mut words = vec![lepc, call];
+    words.extend_from_slice(callee);
+    let fd = fd_from_src(&words);
+    let mut items = same_items(&[lepc, call]);
+    items[1].target = Some(0x20);
+    super::return_addr::return_addresses(&mut items, &[], &fd).map(|(_, pairs)| pairs)
+}
+
+/// `word`, an sm_75 instruction, with its operand `operand` set to `value`.
+fn with_operand(word: u128, operand: u16, value: u64) -> u128 {
+    let d = Decoder::new(75).decode(word).expect("decode");
+    super::util::put_operand(&d, operand, value, 75).expect("put the operand")
+}
+
+/// `RET.ABS` carries a second predicate, `Pp` (nvdisasm prints `RET.ABS.NODEC P1, R128 0x20`),
+/// which conditions it as it conditions a branch: where it is false, the lanes fall through. A
+/// callee whose fall-through then returns another way does not return through the pair only.
+/// (Seen to fail with the walk, the ways of the flow and the lives of predicates reading the
+/// guard only: the pair was accepted, and the return was taken to end every way.)
+#[test]
+fn a_return_under_a_second_predicate_does_not_end_the_walk_of_the_callee() {
+    use crate::generated::fields::OP_PP;
+    let second = with_operand(RET_ABS_R128_20, OP_PP, 1);
+    let d = Decoder::new(75).decode(second).expect("RET.ABS.NODEC P1, R128 0x20");
+    assert!(crate::pairing::unguarded(&d), "no guard");
+    assert!(!crate::pairing::unconditional(&d), "but a condition");
+    let refused = a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[second, RET_REL]).expect_err("not a pair");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+    // Its fall-through returns through the pair too: a pair.
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[second, RET_ABS_R128_20]).expect("a pair"),
+        vec![(0, 16)]
+    );
+    // A return without one ends the way: what follows it is not the callee's.
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[RET_ABS_R128_20, RET_REL]).expect("a pair"),
+        vec![(0, 16)]
+    );
+}
+
+/// The lives of predicates take a return under its second predicate as one that may fall
+/// through, as a guarded one.
+#[test]
+fn a_return_under_a_second_predicate_falls_through_in_the_lives_of_predicates() {
+    use crate::generated::fields::OP_PP;
+    let lives = |words: &[u128]| super::liveness::compute_liveness(&fd_from_src(words)).successors;
+    assert_eq!(lives(&[RET_ABS_R128_20, NOP])[0], Vec::<usize>::new());
+    assert_eq!(lives(&[with_operand(RET_ABS_R128_20, OP_PP, 1), NOP])[0], vec![1]);
+    assert_eq!(lives(&[with_operand(RET_REL, OP_PP, 1), NOP])[0], vec![1]);
+}

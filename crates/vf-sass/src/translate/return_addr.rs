@@ -303,11 +303,11 @@ fn callee_returns_through_lepc(
                 return false;
             }
             rets += 1;
-            if crate::pairing::unguarded(d) {
+            if crate::pairing::unconditional(d) {
                 continue;
             }
             // A guarded return is one way out; the other falls through, and must be a way
-            // back through the pair too.
+            // back through the pair too. So is a return under its second predicate.
         }
         // LEPC Rd writes the pair Rd:Rd+1, and RET.ABS Ra reads the pair: a write of either
         // half between them makes the return address wrong.
