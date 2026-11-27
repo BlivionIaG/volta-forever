@@ -94,6 +94,31 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
     misruled    the immediate of the first instruction translated by a rule to ordinary registers
                 is altered by one
 
+With a LEPC immediately before a direct call (the k_lepc cubins of tests/kernels/translate):
+
+    lepc_not_adjacent
+                a NOP between the LEPC and the call of a pair: the callee returns into it
+    lepc_register_changed
+                the LEPC of a pair writes another even pair than the one the callee returns
+                through
+    lepc_upper_unseen
+                a write of Rd+1, the upper half of the LEPC's pair, does not end the pair
+                (k_lepc.upper-written: the callee writes R5 between `LEPC R4` and its return)
+    lepc_guarded_return
+                every return ends the walk of the callee: the lanes of a guarded one go on
+                unseen (k_lepc.guarded-return: they return by a RET.REL through a MOV left as it
+                was)
+    lepc_second_predicate
+                a return is conditional by its guard only, not by its second predicate
+                (k_lepc.second-predicate: the same with `RET.ABS.NODEC P0, R6 0x20`)
+    lepc_guarded
+                a LEPC under a guard is taken as the return address of the call after it
+                (k_lepc.guarded-lepc: `@P0 LEPC R6`, which every lane that calls skips)
+    lepc_beside_call
+                a LEPC before a direct call that is not a pair is let be, and the call is
+                translated as an ordinary one (k_lepc.beside-call: the program stores the LEPC's
+                number, which the translation changes)
+
 With pairs of products on whole rows (the translation as it is has them, unless VF_PAIRS=0:
 these change nothing then):
 
@@ -481,10 +506,86 @@ def patched(control):
         out = return_addresses(self)
         for item in self.items:
             if item.d is not None and item.d.mnemonic == 'LEPC':
+                # (Another even pair: R7, which this made of R6 until 2026-11-27, is no pair at
+                # all, and would fall to a rule of the register's alignment as well.)
                 register = item.d.ops['Rd']
-                item.word = self.put(item.d.c, item.word, 'Rd', (register + 1) & 0xff)
+                item.word = self.put(item.d.c, item.word, 'Rd', register ^ 2 if register < 254 else 4)
                 break
         return out
+
+    # The translator's walk of the callee of a LEPC and a direct call, and its premise of a pair,
+    # as they are, given what an earlier version of them saw: the source with an instruction
+    # changed, or a LEPC without its guard. The arguments are bound by their names, and the
+    # change is made again at every call, so at every attempt of the translator at a function.
+    walk, premise = Function.callee_returns_through_lepc, Function.lepc_premise
+    walk_parameters, premise_parameters = inspect.signature(walk), inspect.signature(premise)
+
+    def seen_as(d, writes=None, **ops):
+        """A copy of the decoded instruction `d`, with `writes` and the operands `ops` changed
+        (`Pg_not` is `Pg@not`)."""
+        out = machine.Decoded()
+        for slot in machine.Decoded.__slots__:
+            setattr(out, slot, getattr(d, slot))
+        out.ops = dict(d.ops, **{k.replace('_not', '@not'): v for k, v in ops.items()})
+        if writes is not None:
+            out.writes = writes
+        return out
+
+    def walking(change, doc):
+        """The walk, on the source as `change(d, register)` makes each instruction of it."""
+        def walk_changed(*args, **kwargs):
+            given = walk_parameters.bind(*args, **kwargs)
+            self, register = given.arguments['self'], given.arguments['register']
+            src = self.src
+            self.src = [change(d, register) for d in src]
+            try:
+                return walk(*given.args, **given.kwargs)
+            finally:
+                self.src = src
+        walk_changed.__doc__ = doc
+        return walk_changed
+
+    lepc_upper_unseen = walking(
+        lambda d, register: seen_as(d, writes=[w for w in d.writes if w != ('R', register + 1)]) if ('R', register + 1) in d.writes else d,
+        """A write of the upper half of the LEPC's pair, Rd+1, does not end the pair (as until
+        8e6fce7): a callee that writes it is taken to return through the pair.""")
+    lepc_guarded_return = walking(
+        lambda d, register: seen_as(d, Pg=7, Pg_not=0, Pp=7, Pp_not=0) if d.mnemonic == 'RET' else d,
+        """Every return ends the walk of the callee (as until 8e6fce7): the lanes of a guarded one
+        that fall through are taken to have returned.""")
+    lepc_second_predicate = walking(
+        lambda d, register: seen_as(d, Pp=7, Pp_not=0) if d.mnemonic == 'RET' else d,
+        """A return is taken to be conditional by its guard only, not by its second predicate (as
+        at 8e6fce7).""")
+
+    def lepc_guarded(*args, **kwargs):
+        """A LEPC under a guard is taken as the call's return address (as at 8e6fce7)."""
+        given = premise_parameters.bind(*args, **kwargs)
+        given.arguments['lepc'] = seen_as(given.arguments['lepc'], Pg=7, Pg_not=0)
+        return premise(*given.args, **given.kwargs)
+
+    def lepc_beside_call(self):
+        """A LEPC immediately before a direct call that is not a pair is let be, and the call is
+        translated as an ordinary one, its MOV fixed (as until 8e6fce7): each LEPC that the
+        translator refuses as one without a call after it, and that is right before a direct
+        call, is kept out of the sight of return_addresses, and put back after it."""
+        hidden, relocate = [], list(self.relocate)
+        try:
+            while True:
+                try:
+                    return return_addresses(self)
+                except translate.Refused as refused:
+                    m = re.match(r'LEPC at 0x([0-9a-f]+) without a call after it$', str(refused))
+                    at = int(m.group(1), 16) if m else None
+                    k = next((k for k in range(len(self.items) - 1) if at is not None and 16 * self.items[k].origin == at
+                              and self.items[k].d.mnemonic == 'LEPC' and self.items[k + 1].d.c.name.startswith('call_rel')), None)
+                    if k is None:
+                        raise
+                    hidden.append((k, self.items.pop(k)))
+                    self.relocate = list(relocate)
+        finally:
+            for k, item in reversed(hidden):
+                self.items.insert(k, item)
 
     def alive_scratch_pred(self):
         """For each minimum (scratch_at): replace its predicate with the HIGHEST one that
@@ -893,6 +994,11 @@ def patched(control):
         'as it is': {},
         'lepc_not_adjacent': {'return_addresses': lepc_not_adjacent},
         'lepc_register_changed': {'return_addresses': lepc_register_changed},
+        'lepc_upper_unseen': {'callee_returns_through_lepc': lepc_upper_unseen},
+        'lepc_guarded_return': {'callee_returns_through_lepc': lepc_guarded_return},
+        'lepc_second_predicate': {'callee_returns_through_lepc': lepc_second_predicate},
+        'lepc_guarded': {'lepc_premise': lepc_guarded},
+        'lepc_beside_call': {'return_addresses': lepc_beside_call},
         'unsaved': {'stand_ins': unsaved},
         'blind': {'liveness': blind},
         'cut': {'liveness': cut},
@@ -1377,9 +1483,12 @@ def patched(control):
 CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 
 # A direct call whose return address is the program counter of the LEPC immediately before it
-# (cuDNN 9.24's sm_75 kernels): tests/kernels/translate/k_lepc.sm75.cubin carries the pair, so
-# these run in the passes of tests/sass/controls.sh.
-LEPC_CONTROLS = ['lepc_not_adjacent', 'lepc_register_changed']
+# (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by
+# make_lepc_cubin.py) carry the pair and the cases that are not one, so these run in the passes of
+# tests/sass/controls.sh: lepc_not_adjacent and lepc_register_changed change the pair of
+# k_lepc.sm75.cubin, the others make a pair of the case each is named for.
+LEPC_CONTROLS = ['lepc_not_adjacent', 'lepc_register_changed', 'lepc_upper_unseen', 'lepc_guarded_return', 'lepc_second_predicate',
+                 'lepc_guarded', 'lepc_beside_call']
 CONTROLS += LEPC_CONTROLS
 # (Those of pairs of products on whole rows: only when the translator makes them, not with VF_PAIRS=0.)
 PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk', 'inplace', 'stepfast', 'unsettled', 'unsynced', 'unpermuted', 'unconverted', 'notalso']
@@ -1505,7 +1614,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
     """(problems validate.py finds, its first objection) for one cubin; (None, '') when the control
     changed nothing in its translation, which `untouched` holds by path. (`validated` false: the
     translation as it is is kept there and not validated.)"""
-    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one',
+    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one',
                                                              'kept_for_rows', 'whole_rows', 'half_of_pair', 'converted',
                                                              'from_memory', 'to_memory', 'frame_top', 'load_word', 'store_word', 'read_back')}
     for name, replacement in patched(control).items():
