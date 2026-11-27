@@ -1938,3 +1938,23 @@ fn a_guarded_lepc_or_call_is_not_a_pair() {
         vec![(0, 16)]
     );
 }
+
+/// `LEPC Rd` writes the pair Rd:Rd+1 and `RET.ABS Ra` reads it: the register of the pair is an
+/// even general register below R254. `LEPC RZ` with `RET.ABS RZ 0x20` returns to the absolute
+/// address 0x20, and an odd register or R254 names no such pair: each is refused, with the
+/// reason, although its callee returns through the same register. R252, the last pair, is one.
+/// (Seen to fail without the rule: the three were taken as pairs.)
+#[test]
+fn the_register_of_a_lepc_pair_is_an_even_general_register_below_r254() {
+    use crate::generated::fields::{OP_RA, OP_RD};
+    let through = |register: u64| {
+        let lepc = with_operand(LEPC_R128, OP_RD, register);
+        let ret = with_operand(RET_ABS_R128_20, OP_RA, register);
+        a_lepc_before_a_call(lepc, CALL_TO_NEXT, &[ret])
+    };
+    for register in [255, 129, 254] {
+        let refused = through(register).expect_err("not a pair");
+        assert_eq!(refused.0, "LEPC at 0x0 without a call after it", "R{register}");
+    }
+    assert_eq!(through(252).expect("R252:R253 is a pair"), vec![(0, 16)]);
+}

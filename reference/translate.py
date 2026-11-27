@@ -2355,8 +2355,12 @@ class Function:
         the LEPC is the call's return address: both under no predicate. A guarded LEPC leaves its
         register as it was in the lanes it skips, which then call with something else there; a
         call under a guard or under its second predicate is not made in some lanes, which go on
-        past it."""
-        return pairing.unconditional(lepc) and pairing.unconditional(call)
+        past it. And the LEPC's register is the first of a pair of general registers, Rd:Rd+1,
+        which is what `LEPC Rd` writes and `RET.ABS Ra` reads: an even one below R254. RZ holds
+        no address, and an odd register or R254 is no such pair (the descriptions make them
+        illegal; the decoders do not enforce that)."""
+        register = lepc.ops.get('Rd', 255)
+        return pairing.unconditional(lepc) and pairing.unconditional(call) and register % 2 == 0 and register < 254
 
     def callee_returns_through_lepc(self, flow, target, register):
         """Whether every RET the callee can reach is RET.ABS on `register`, adding 0x20 (the

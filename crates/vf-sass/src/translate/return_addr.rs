@@ -273,8 +273,16 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
 /// LEPC is the call's return address: both under no predicate. A guarded LEPC leaves its
 /// register as it was in the lanes it skips, which then call with something else there; a call
 /// under a guard or under its second predicate is not made in some lanes, which go on past it.
+/// And the LEPC's register is the first of a pair of general registers, `Rd:Rd+1`, which is
+/// what `LEPC Rd` writes and `RET.ABS Ra` reads: an even one below R254. RZ holds no address,
+/// and an odd register or R254 is no such pair (the descriptions make them illegal; the
+/// decoders do not enforce that).
 fn lepc_premise(lepc: &crate::decode::Decoded, call: &crate::decode::Decoded) -> bool {
-    crate::pairing::unconditional(lepc) && crate::pairing::unconditional(call)
+    let register = lepc.op_or(OP_RD, 255);
+    crate::pairing::unconditional(lepc)
+        && crate::pairing::unconditional(call)
+        && register.is_multiple_of(2)
+        && register < 254
 }
 
 /// Whether every RET the callee can reach is `RET.ABS` on `register`, adding 0x20 (the call is
