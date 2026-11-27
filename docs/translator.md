@@ -388,6 +388,23 @@ structure (the `MOV` whose value matches the return point and whose register
 reaches the call; the two terms of the `LEPC` addition), and refuses the
 function when it cannot.
 
+A direct call may also have its return address from a `LEPC` immediately before
+it, when its callee returns by `RET.ABS.NODEC R30 0x20`: the `LEPC` reads its own
+place, and 0x20 after it is the instruction after the call (the sm_75 code of
+cuBLASLt 13.5, where cuBLAS's sgemm is, and of cuDNN has such calls: 15,532 in
+35 cubins of the held-out corpus). The two move together,
+so no number is fixed up, a `MOV` of the same number is left as it is (it may be
+data), and a schedule that would put anything between them is refused. The
+callee decides whether the `LEPC` is the call's: the `LEPC` and the call are
+under no predicate, its register is the first of an even pair below R254 (`LEPC
+Rd` writes `Rd:Rd+1`, and `RET.ABS` reads the pair), and every way from the
+callee's entry (by its branches both ways, its jump tables, and on past a return
+under a guard or under its second predicate, where some lanes go on) comes to a
+`RET.ABS` of that register adding 0x20, calls nothing, exits nowhere, and writes
+neither register. Any other `LEPC` before a direct call is refused, as a `LEPC`
+without a call after it, and the call keeps the rule of an ordinary one. The
+cases are `tests/kernels/translate/k_lepc*.sm75.cubin` (`make_lepc_cubin.py`).
+
 Of PyTorch's cubins: every relative call (`CALL.REL`) has a `MOV` with the
 return address before it, and every indirect call has its `LEPC` immediates in
 one of two recognized arrangements. Four functions are refused for a return

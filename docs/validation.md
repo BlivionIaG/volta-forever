@@ -357,7 +357,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 118
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 125
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -379,8 +379,8 @@ the controls need), 2026-11-23:
 
 Eighty minutes with 24 processes.
 
-Two of the four controls written since are in section 8 (`doublesoon`, `doubleacross`). The two
-others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
+Of the twelve controls written since, two are in section 8 (`doublesoon`, `doubleacross`), and
+one is `rebatched` (section 2, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
 registers"; pull request #15): `unpaired` gives the upper half of a 64-bit uniform operand
 another register than the one above its lower half's, and `misruled` alters by one the immediate
 of the first instruction of a function that a rule translates to ordinary registers. At the
@@ -388,6 +388,18 @@ default, one process a cubin, on 49 cubins (35 of the held-out corpus and of the
 which `unpaired` stopped until it took the arguments of the translator by their names, and 14
 others), `unpaired` changed the translation of 46 and was objected to in each, `misruled` changed
 45 and was objected to in each.
+
+Seven came with the pairs of a `LEPC` and a direct call (section 2, "Return addresses"; pull
+request #9), on the cases of `tests/kernels/translate/k_lepc*.sm75.cubin`, which
+`make_lepc_cubin.py` makes from nvcc's build of `k_lepc.cu`. `lepc_not_adjacent` and
+`lepc_register_changed`, of the pull request, change the pair of `k_lepc.sm75.cubin`. The five
+others each give the translator back one of the faults of the pull request's earlier heads, and
+make a pair of the case each is named for, which the translator refuses as it is:
+`lepc_upper_unseen`, `lepc_guarded_return`, `lepc_second_predicate`, `lepc_guarded`,
+`lepc_beside_call` (the table below). The validator before 2026-11-27 objected to none of the
+five there. On two cubins of the held-out corpus with pairs (cuBLASLt's 2730, cuDNN's 0111), the
+first two are objected to and the five change nothing: no callee at hand has what they take
+away.
 
 A control may change a translation that stays right, and is then rightly not objected to there:
 `alive_home` moves every home to the next register, which may be free too; `short_home` leaves
@@ -552,6 +564,18 @@ control was written for: a fault often breaks more than one rule.)
 | `product_soon_l3` | The selections come two cycles after the last step of a product, not eight (thirteen for halves) | default: 5 of 5; `=8`: 7 of 7 |
 | `load_ur_wrong_slot_l3` | The first load of a uniform register before a matrix sequence takes the word after its own | default: 4 of 4; `=8`: 2 of 2 |
 | `load_ur_no_wait_l3` | The last such load names no scoreboard, and what follows does not wait for it | default: 4 of 4; `=8`: 2 of 2 |
+
+**A LEPC before a direct call (7)**
+
+| Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
+|---|---|---|
+| `lepc_not_adjacent` | A NOP between the `LEPC` and the call of a pair: the callee returns into it | default: 1 of 1 |
+| `lepc_register_changed` | The `LEPC` of a pair writes another even pair than the one the callee returns through | default: 1 of 1 |
+| `lepc_upper_unseen` | A write of `Rd+1`, the upper half of the pair, does not end it (as until 8e6fce7): `k_lepc.upper-written` | default: 1 of 1 |
+| `lepc_guarded_return` | Every return ends the walk of the callee (as until 8e6fce7): the lanes of a guarded one go on unseen, `k_lepc.guarded-return` | default: 2 of 2 |
+| `lepc_second_predicate` | A return is conditional by its guard only (as at 8e6fce7): `k_lepc.second-predicate` | default: 1 of 1 |
+| `lepc_guarded` | A `LEPC` under a guard is taken as the call's return address (as at 8e6fce7): `k_lepc.guarded-lepc` | default: 1 of 1 |
+| `lepc_beside_call` | A `LEPC` before a direct call that is not a pair is let be, and the call is translated as an ordinary one (as until 8e6fce7): `k_lepc.beside-call`, which stores the `LEPC`'s number | default: 3 of 3 |
 
 **What changes nothing.** `boardless` and `unmasked` each need a predicate that the translation
 saves right after an instruction that writes it in a particular way (on a scoreboard; by an
@@ -782,8 +806,8 @@ Everything in this section ran on a V100 through the layer as it is built from t
 
 ### Translated kernels against native builds
 
-`tests/gpu/run.sh` compiles each source of `tests/kernels/translate/` for sm_70 with CUDA 12.9.2
-and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
+`tests/gpu/run.sh` compiles each source of `tests/kernels/translate/` (but `k_lepc.cu`, whose
+cubins are made for the host only) for sm_70 with CUDA 12.9.2 and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
 layer, and each kernel must give what the sm_70 build gives on the same inputs. The native build
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.

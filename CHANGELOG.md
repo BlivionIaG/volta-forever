@@ -6,38 +6,35 @@
 
 - The validator (`reference/validate.py`) took a load without its cache hint (`LTC64B`, `LTC128B`: how much the L2 cache fetches with it, which sm_70 has no field for) for something that the translation adds, and required it to name no batch. The rule is corrected: the load is the program's own instruction, of the same class and table of batches on both architectures, and keeps the batch it names. That batch is BARRIER_EXEMPT on the loads of NVIDIA's own matrix products, as cuBLAS 12.9's sm_70 `volta_sgemm` has it on the same loads. Every such load of cuBLASLt 13's `turing_sgemm` was objected to (11,270 in 14 cubins, once a pull request made those functions translatable). What BARRIER_EXEMPT does is not documented. The evidence is NVIDIA's code: ptxas never names a batch, and in 192 `turing_sgemm`/`volta_sgemm` twins 1,626 hinted loads are, bit for bit, the sm_70 word with the hint cleared and the batch kept, none with the batch cleared. A latent inconsistency of both translators goes with it: at `VF_BORROW` 1, 3 and 8, such a load made to say when it has read a borrowed register lost its batch. It was unreachable in released translations: every hinted load in a function that the layer translates names no batch (PyTorch's 6,400, the held-out corpus's 12,016), and every function with a hinted load that names one is refused at every `VF_BORROW`. No translation of 0.1.6 changes. The new control `rebatched` is objected to in every cubin that it changes.
 - A direct call whose return address is the program counter read by a `LEPC` immediately before
-  it (cuDNN 9.24's sm_75 kernels give direct calls so: `LEPC R128; CALL.REL`) was refused with
-  `LEPC ... without a call after it`. It is translated now: the `LEPC` and the call move with the
-  code, so the return address needs no number fixed up. In one cuDNN 9.24 library, 311 of the 312
-  functions of the cubin that held the refused down-sample kernels were refused; all 312 translate,
-  and the CUDA 13.5 cuBLAS `volta_sgemm` kernel runs (`tests/gpu/run.sh`, `runtime-13.5-ptx`).
-  The callee decides whether an adjacent `LEPC` is the call's return address: when every `RET`
-  it can reach is `RET.ABS` on the `LEPC`'s register adding `0x20` and nothing of it writes that
-  register, the pair is the return address and **no `MOV` of the same number is fixed** (it may
-  be data; a cuDNN function has one); otherwise the call is an ordinary one and exactly one `MOV`
-  of its return address, before it and reaching it in a straight line, is fixed, as without a
-  `LEPC` — none or several are refused. The scheduler's fillers must not come between an
-  accepted pair; the translation refuses if they do. The validator checks each accepted pair by
-  itself (the `RET.ABS` register and immediate, no writes, no branch at the call) and that the
-  pair stays adjacent with the `LEPC` unchanged; it no longer objects to an adjacent `LEPC` whose
-  callee returns another way, which is an ordinary call. `LEPC Rd` writes the 64-bit pair
-  `Rd:Rd+1` and `RET.ABS Ra` reads it: a callee that writes either half does not return through
-  the pair, and a guarded `RET.ABS` is only one way out (its fall-through must return through the
-  pair too). Only an accepted pair exempts its `LEPC` from "without a call after it", as on
-  `main`. `tests/kernels/translate/k_lepc.cu` and its checked-in cubin (the shape made from
-  nvcc's `MOV` and `RET.REL` by `make_lepc_cubin.py`, in a register pair its callee leaves alone)
-  carry the pair for the unit tests, `compare.sh` and `controls.sh`; `tests/kernels/k_lepc_upper.sm75.cubin`
-  is the first build, whose callee writes the upper half, kept as the refused case. The controls
-  `lepc_not_adjacent` and `lepc_register_changed` are objected to on the pair. The
-  independent validator first reported 1,040 "gives a predicate back" problems
-  in the newly translated cuDNN functions; they were its own rule counting `RZ` (255) as a
-  register of the translation (below).
+  it, with a callee that returns by `RET.ABS.NODEC Rd 0x20` (`LEPC R30; CALL.REL`), was refused
+  with `LEPC ... without a call after it`. The sm_75 code of cuBLASLt 13.5 (where cuBLAS's sgemm
+  is) and of cuDNN gives direct calls so: 15,532 of them in 35 cubins of the held-out corpus.
+  Such a pair is translated now. The `LEPC` and the call move together, so no number of the
+  return address is fixed up, and a `MOV` of the same number is left as it is (it may be data); a
+  schedule that would put anything between the two is refused. The callee decides whether the
+  `LEPC` is the call's: the `LEPC` and the call are under no predicate, `Rd` is an even register
+  below R254 (`LEPC Rd` writes the 64-bit pair `Rd:Rd+1`, which `RET.ABS` reads), and every way
+  from the callee's entry (its branches both ways, its jump tables, and on past a return under a
+  guard or under its second predicate, where some lanes go on) comes to a `RET.ABS` of `Rd`
+  adding `0x20`, calls nothing, exits nowhere and writes neither `Rd` nor `Rd+1`. Any other
+  `LEPC` before a direct call is refused, as before, and the call keeps the rule of an ordinary
+  one (exactly one `MOV` of its return address before it, reaching it in a straight line). A
+  load rebuilt without its cache hint (`LDG.E.LTC128B`, in such cuBLASLt kernels) names no batch
+  of its original schedule now. Measured by differential runs of the pull request against
+  `main`: no function that was translated is translated otherwise; at each of ten settings of
+  the translator, 1,751 functions with such a pair that were refused are translated; the two
+  translators give the same bytes; cuBLAS 13.5's `volta_sgemm` runs through the layer on a V100
+  with 0 wrong results (`tests/gpu/run.sh`, `runtime-13.5-ptx`), and the translated
+  `k_lepc.sm75.cubin` gives the right result for each of 1,000,003 elements (pull request #9, by
+  themactep).
+- A return under its second predicate (`RET.ABS.NODEC P1, R30 0x20`: where P1 is false, the
+  lanes go on, as a branch's) was taken in both translators as one that always returns, in the
+  ways of a function and in the lives of predicates. It falls through there now. None of the
+  15,532 callees of the pairs above has one.
 - `reference/validate.py` took an `R2P` that restores predicates from `RZ` for one of the
   translation's restores: `RZ` is 255, above every register, and the rule identified a register
-  of the translation by "above the highest". cuDNN 9.24's sm_75 kernels have such `R2P`s (clear
-  predicates); the validator reported 1,040 problems on a translation that the two translators
-  agree on. `RZ` is not a register of the translation; with it excluded, the 312-function
-  cuDNN 9.24 cubin checks with 0 problems.
+  of the translation by "above the highest". cuDNN's sm_75 kernels have such `R2P`s (clear
+  predicates). `RZ` is not a register of the translation (pull request #9, by themactep).
 - PTX, cubins and fat binaries given to the driver's linker in files (`cuLinkAddFile`, `cuLinkAddFile_v2`) went to the driver as they were, where the same bytes given in memory (`cuLinkAddData`) are adapted: on a V100, NVIDIA's driver refuses a file of PTX for sm_75 made by CUDA 13.5 (222, `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`) and one of relocatable sm_75 machine code (209, `CUDA_ERROR_NO_BINARY_FOR_GPU`), and links a fat binary of sm_75 machine code and PTX into an image without its kernels. The layer now reads such a file and gives the driver's `cuLinkAddData` what it makes of it, as of the same bytes in memory; its kernels that cannot run are refused at their lookup in the image that the link makes, with their line. The driver is given the file itself when nothing in it is adapted, when it cannot be read, and when the driver refuses what the layer made of it; a file of another type (a host object, a library of them) is not read, as such an input in memory is not (pull request #18, by midhatn). What is still not carried through a link, in memory or in a file, is in `LIMITS.md` ("Kernels refused"): a kernel whose code is a trap and nothing else, and a call into a function of another input that cannot run.
 - A function of sm_75 machine code with `UIMAD` of an immediate addend (`UIMAD UR4, UR4, UR5, 0x240`), or with a carry in (`UIMAD.X`, `UIMAD.WIDE.X`), was refused, and with it its kernel ("no translation for uimad__URURsI_URURI (UIMAD)": issue #8, of exllamav3's `exl3_moe_kernel`). These forms now become `IMAD`, `IMAD.X` and `IMAD.WIDE.X` on the ordinary registers that stand for their uniform ones (pull request #15, by midhatn). In the held-out corpus, at the default setting, 691 functions of 152 cubins are translated that were refused (cuBLASLt 293, cuSPARSE 112, cuFFT 101, cuSOLVER 73, NPP 61, cuBLAS 35, cuDNN 8, vLLM's compiled extension 6, cuRAND 2), and no function that was translated before is translated otherwise, in the 11,620 cubins of the corpora and of the tests at ten settings of the translator; 51 functions of 9 cubins that were refused for `UIMAD` are still refused, for the next form they hold that has no rule (38 `UPRMT`, 6 `UPOPC`, 4 of the class `lea_hi_noimm_sx32__RUR_RUR`, 2 `UFLO`) or for a call's return address (1). The kernels of issue #8 were not at hand: what they meet after `UIMAD` was not seen.
 
@@ -58,6 +55,28 @@
 - `tests/gpu/run.sh` (`translated-k_uimad`, 233 cases): the two kernels of `tests/kernels/translate/k_uimad.cu`, with `UIMAD` of an immediate and `UIMAD.WIDE`, give through the layer what their native sm_70 build gives; unit tests translate a word of each new form, and a `UIMAD.X` and a `UIMAD.WIDE.X` put into test kernels, with the two halves of a 64-bit operand on an even register and the next (pull request #15, by midhatn).
 - Validator: the ordinary register that stands for a 64-bit uniform operand is even, and the uniform register above it has the ordinary register above that one wherever it is named alone (pull request #15, by midhatn; the translators already placed pairs so). Two controls come with it: `unpaired` gives the upper half another register, `misruled` alters by one an immediate of an instruction translated to ordinary registers; at the default, one process a cubin, they changed the translation of 46 and 45 of 49 cubins tried (35 of them cubins on which `unpaired` as the pull request wrote it ended its process), and were objected to in each.
 - `tests/kernels/translate/k_hints.cu`: loads with a cache hint (`LDG.E.LTC128B` with `.CONSTANT`, `.STRONG.GPU`, `.EL`, 64 and 128 bits, `LDG.E.LTC64B.U16`, a generic `LD`, loads under guards and at an address with a uniform part), translated and run against the native sm_70 build and a CPU computation (`translated-k_hints`). Again from `k_hints.batched.sm75.cubin` (`batched_hints.py`: every hinted LDG names BARRIER_EXEMPT, as cuBLAS has them), by default and at `VF_BORROW=1` (`translated-hints-batched`): `tests/gpu/run.sh` has 236 cases.
+- Validator: a `LEPC` immediately before a direct call is the call's return address only where
+  its own walk of the original shows the pair (nvdisasm's text, the decoder's writes, its own ways
+  through the callee, on past a return under a guard or under its second predicate). A `LEPC`
+  beside a direct call that is not such a pair is a problem, and so is a direct call that is not
+  one whose next instruction moved with no `MOV` of its return address saying where. On the
+  translations that the pull request's earlier heads made wrongly of hand-made cases (a callee
+  that writes `Rd+1`, a guarded return then a `RET.REL`, a `LEPC` beside an ordinary call, and
+  twelve others), it found 0 problems; it now finds at least one in each, with the reason. It finds
+  0 in the 35 cubins with pairs (2,288,360 instructions of 1,752 functions), and on the
+  translations of the cases that are right.
+- `tests/kernels/translate/make_lepc_cubin.py` makes the six `k_lepc*.sm75.cubin` from nvcc's
+  build of `k_lepc.cu` (the command is in its docstring), byte for byte: the pair, and five
+  cases that the translators refuse, among them the pull request's first build
+  (`k_lepc.upper-written`, which was `tests/kernels/k_lepc_upper.sm75.cubin`). Unit tests
+  translate each and check the reason of each refusal. Seven controls of `reference/controls.py`
+  are on these: `lepc_not_adjacent` and `lepc_register_changed` (pull request #9, by themactep)
+  change the pair, and `lepc_upper_unseen`, `lepc_guarded_return`, `lepc_second_predicate`,
+  `lepc_guarded` and `lepc_beside_call` give the translator back a fault of the pull request's
+  earlier heads. Each is objected to in every cubin whose translation it changes.
+- `tests/gpu/run.sh` (`runtime-13.5-ptx`): cuBLAS 13.5's sgemm is expected to run through the
+  layer (`sgemm check: 0 wrong`, `cublasSgemm -> 0`), where its kernel was refused (pull request
+  #9, by themactep).
 
 ## 0.1.6 (2026-11-25)
 
