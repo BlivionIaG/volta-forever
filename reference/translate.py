@@ -1610,11 +1610,9 @@ class Function:
         if name == 'r2ur__noOR' and ops.get('Pu', 7) == 7:
             move = mc.assemble('mov__RRR_RR', Rd=self.R(ops['URd']), Rb=ops['Ra'], **guard)
             return [Item((move & ~(31 << USCHED)) | (w & (31 << USCHED)) | wait, i, 'move')]
-        if name in ('ldg__sImmOffset', 'ld__sImmOffset') and ops.get('sp2'):
+        if name in ('ldg__sImmOffset', 'ld__sImmOffset') and ops.get('sp2') and mc.decode(70, self.put(d.c, w, 'sp2', 0)) is not None:
             # What the load says to the cache about its neighbours: sm_70 has no such thing to say.
-            cleared = self.put(d.c, w, 'sp2', 0)
-            if mc.decode(70, cleared) is not None:
-                return [Item(self.without_batch(name, cleared), i, 'without its cache hint')]
+            return [Item(self.put(d.c, w, 'sp2', 0), i, 'without its cache hint')]
         if name in mc.rule_of:
             out = self.rule(d, mc.rule_of[name], i)
             after = mc.decode(70, out)
@@ -2335,19 +2333,6 @@ class Function:
                 raise Refused('a relocation on an instruction that the translation rewrites')
             moved.append(16 * became[origin][0] + offset % 16)
         return moved
-
-    def without_batch(self, name, word):
-        """`word`, a load the translation changed, with the batch of its original scheduling
-        table cleared: what the translation changed names no batch (its schedule is the
-        translation's). The wait hint of the table (its low five bits) stays."""
-        cls = self.mc.md70.by_name[name]
-        for kind, fields, data in self.mc.d70.plan(cls):
-            if kind == 'table' and data[0] == 'TABLES_opex_0':
-                opex = fields[0].get(word)
-                if opex >> 5:
-                    word = fields[0].put(word, opex & 31)
-                break
-        return word
 
     # ---- return addresses ----------------------------------------------------------------------------------
     def lepc_premise(self, lepc, call):

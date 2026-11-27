@@ -18,11 +18,11 @@
   guard or under its second predicate, where some lanes go on) comes to a `RET.ABS` of `Rd`
   adding `0x20`, calls nothing, exits nowhere and writes neither `Rd` nor `Rd+1`. Any other
   `LEPC` before a direct call is refused, as before, and the call keeps the rule of an ordinary
-  one (exactly one `MOV` of its return address before it, reaching it in a straight line). A
-  load rebuilt without its cache hint (`LDG.E.LTC128B`, in such cuBLASLt kernels) names no batch
-  of its original schedule now. Measured by differential runs of the pull request against
-  `main`: no function that was translated is translated otherwise; at each of ten settings of
-  the translator, 1,751 functions with such a pair that were refused are translated; the two
+  one (exactly one `MOV` of its return address before it, reaching it in a straight line). The
+  loads without their cache hint of those cuBLASLt kernels keep their batch (above). Measured by
+  differential runs of the pull request against `main` (where such loads named no batch): no
+  function that was translated is translated otherwise; at each of ten settings of the
+  translator, 1,751 functions with such a pair that were refused are translated; the two
   translators give the same bytes; cuBLAS 13.5's `volta_sgemm` runs through the layer on a V100
   with 0 wrong results (`tests/gpu/run.sh`, `runtime-13.5-ptx`), and the translated
   `k_lepc.sm75.cubin` gives the right result for each of 1,000,003 elements (pull request #9, by

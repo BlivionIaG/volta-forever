@@ -1807,32 +1807,6 @@ fn the_lepc_test_kernel_has_the_pair() {
     );
 }
 
-/// A Turing load rebuilt without its cache hint is an instruction the translation changed: it
-/// must name no batch of the original schedule. The word is cuBLASLt 13's
-/// `@P3 LDG.E.LTC128B.U8.CONSTANT.GPU R64, [R76]` (the batch is 5 there); without the batch
-/// clearing it, the validator says "names another batch than the instruction".
-#[test]
-fn a_rebuilt_turing_load_names_no_batch() {
-    let mut dec75 = Decoder::new(75);
-    let mut dec70 = Decoder::new(70);
-    let word = 0x140ea400001e4120000000004c403381u128;
-    let d = dec75.decode(word).expect("sm_75 LDG");
-    assert_eq!(d.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0), 0);
-    let cleared = super::util::put_operand(&d, crate::generated::fields::OP_SP2, 0, 75).expect("clear the hint");
-    assert!(dec70.decode(cleared).is_some(), "the hint cleared is sm_70");
-    let mut batch = |w: u128| {
-        dec70
-            .decode(w)
-            .unwrap()
-            .op_or_name("TABLES_opex_0(batch_t,usched_info)", 0)
-            >> 5
-    };
-    assert_eq!(batch(cleared), 5, "the source's batch is still named");
-    let cleaned = super::instruction::without_batch("ldg__sImmOffset", &d, cleared).expect("clear the batch");
-    assert_eq!(batch(cleaned), 0, "a changed instruction names no batch");
-    assert!(dec70.decode(cleaned).is_some());
-}
-
 /// The first build of the LEPC test kernel, kept as the refused case: its callee writes R5
 /// between `LEPC R4` and `RET.ABS R4`, and `LEPC Rd`/`RET.ABS Ra` are 64-bit pairs, so the
 /// upper half of the return address is not what the LEPC read. The translators refuse it (the
