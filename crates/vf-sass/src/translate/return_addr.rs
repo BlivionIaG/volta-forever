@@ -285,6 +285,25 @@ fn lepc_premise(lepc: &crate::decode::Decoded, call: &crate::decode::Decoded) ->
         && register < 254
 }
 
+/// The whole value of the operand `name_id` of the sm_75 instruction `d`, scaled as the decoder
+/// scales it. The decoder keeps 32 bits of each operand, and the number that `RET.ABS` adds
+/// (`Ra_offset`) has 48 bits, times 4: `RET.ABS.NODEC R6 0x800000020` read as adding 0x20.
+fn whole_operand(d: &crate::decode::Decoded, name_id: u16) -> Option<u64> {
+    let class = &crate::generated::classes::SM75_CLASSES[d.class_id as usize];
+    let operands = &crate::generated::classes::SM75_OPERANDS[class.10 as usize..(class.10 + class.11) as usize];
+    operands
+        .iter()
+        .find(|&&(nid, _, _, _)| nid == name_id)
+        .map(|&(_, fid, scale, kind)| {
+            let raw = crate::field::get(fid, d.word);
+            if kind == 2 && scale > 0 {
+                raw * u64::from(scale)
+            } else {
+                raw
+            }
+        })
+}
+
 /// Whether every RET the callee can reach is `RET.ABS` on `register`, adding 0x20 (the call is
 /// two instructions after the LEPC), and nothing of the callee writes `register`. A callee that
 /// calls others, exits, or has an unreachable RET is not shown to return through it.
@@ -311,7 +330,7 @@ fn callee_returns_through_lepc(
         if d.mnemonic == "RET" {
             if !matches!(d.name, "ret__ABS" | "ret__ABS_UR")
                 || d.op_or(OP_RA, 255) != register
-                || d.op_or(OP_RA_OFFSET, 0) != 0x20
+                || whole_operand(d, OP_RA_OFFSET) != Some(0x20)
             {
                 return false;
             }

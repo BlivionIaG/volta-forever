@@ -2030,3 +2030,19 @@ fn the_lepc_test_kernels_are_translated_as_their_cases_say() {
         ("ret__ABS", 6, 0x20)
     );
 }
+
+/// `RET.ABS` adds a number of 48 bits (times 4) to its register: one that is 0x20 in its low 32
+/// bits only is not the instruction after the call. The Rust translator read the number through
+/// the decoder, which keeps 32 bits of each operand, and took `RET.ABS.NODEC R128 0x800000020`
+/// for a return through the pair, where the reference refuses it (seen by the fuzzer: a bit of
+/// that number flipped in k_lepc.sm75.cubin, the two translators gave different bytes).
+#[test]
+fn a_return_that_adds_more_than_0x20_is_not_through_the_pair() {
+    use crate::generated::fields::OP_RA_OFFSET;
+    // (The field holds the number divided by 4.)
+    let far = with_operand(RET_ABS_R128_20, OP_RA_OFFSET, 0x800000020 / 4);
+    let d = Decoder::new(75).decode(far).expect("RET.ABS.NODEC R128 0x800000020");
+    assert_eq!(d.op_or(OP_RA_OFFSET, 0), 0x20, "what the decoder keeps");
+    let refused = a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[far]).expect_err("not a pair");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+}
