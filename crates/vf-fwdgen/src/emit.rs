@@ -116,23 +116,51 @@ pub fn write_sources(
             continue;
         };
         let n = &e.name;
-        writeln!(
-            asm,
-            "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
-        )
-        .unwrap();
-        match &e.action {
-            Action::Forward { .. } => {
-                writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+        if cfg!(target_arch = "aarch64") {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    bti c"
+            )
+            .unwrap();
+            match &e.action {
+                Action::Forward { .. } => {
+                    let off = 8 * i;
+                    writeln!(asm, "    adrp x16, vf_slots\n    add x16, x16, :lo12:vf_slots").unwrap();
+                    if off <= 32760 {
+                        writeln!(asm, "    ldr x17, [x16, #{off}]").unwrap();
+                    } else {
+                        writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
+                    }
+                    writeln!(asm, "    cbz x17, 1f\n    br x17\n1:  mov x16, #{i}\n    b vf_fwd_slow").unwrap();
+                }
+                Action::ForwardStatus { words, .. } => {
+                    writeln!(
+                        asm,
+                        "    mov x16, #{i}\n    mov x17, #{words}\n    b vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            Action::ForwardStatus { words, .. } => {
-                writeln!(
-                    asm,
-                    "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
-                )
-                .unwrap();
+        } else {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
+            )
+            .unwrap();
+            match &e.action {
+                Action::Forward { .. } => {
+                    writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+                }
+                Action::ForwardStatus { words, .. } => {
+                    writeln!(
+                        asm,
+                        "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
         writeln!(asm, "    .size {n},.-{n}").unwrap();
     }
