@@ -144,14 +144,31 @@ fn default_real_path() -> String {
 }
 
 fn load_real() -> Result<RealLib, String> {
-    let path = std::env::var("VF_JITLINK_REAL").unwrap_or_else(|_| default_real_path());
-    let cpath = CString::new(path.as_bytes()).map_err(|e| format!("bad path: {e}"))?;
-    // Safety: calling dlopen/dlsym with valid C strings.
-    let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        let err = unsafe { CStr::from_ptr(libc::dlerror()) };
-        return Err(format!("dlopen({path}): {}", err.to_string_lossy()));
+    let explicit = std::env::var("VF_JITLINK_REAL").ok();
+    let mut candidates = vec![explicit.unwrap_or_else(default_real_path)];
+    if std::env::var_os("VF_JITLINK_REAL").is_none() && std::env::var_os("VF_JITLINK_REAL_DIR").is_none() {
+        candidates.push("/usr/local/cuda-12.6/lib64/libnvJitLink.so.12".to_string());
+        candidates.push("/usr/local/cuda/lib64/libnvJitLink.so.12".to_string());
     }
+    let mut handle = std::ptr::null_mut();
+    let mut chosen = String::new();
+    let mut last_err = String::new();
+    for path in candidates {
+        let cpath = CString::new(path.as_bytes()).map_err(|e| format!("bad path: {e}"))?;
+        // Safety: calling dlopen/dlsym with valid C strings.
+        let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if !h.is_null() {
+            handle = h;
+            chosen = path;
+            break;
+        }
+        let err = unsafe { CStr::from_ptr(libc::dlerror()) };
+        last_err = format!("dlopen({path}): {}", err.to_string_lossy());
+    }
+    if handle.is_null() {
+        return Err(last_err);
+    }
+    let path = chosen;
 
     macro_rules! sym {
         ($name:expr, $ty:ty) => {{
@@ -203,7 +220,19 @@ fn real() -> Result<&'static RealLib, c_int> {
 
 /// The PTX adaptation policy for nvJitLink: ptx_max is (8,8) because ptxas/nvJitLink 12.9.2 only
 /// accepts up to PTX ISA 8.8 (the driver JIT accepts 9.0, but we are not using the driver JIT here).
+fn jitlink_target_sm() -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if !cfg!(test) {
+        return 72;
+    }
+    70
+}
+
 fn jitlink_policy() -> vf_adapt::Policy {
+    #[cfg(target_arch = "aarch64")]
+    if !cfg!(test) {
+        return vf_adapt::Policy::cuda_12_6().with_environment();
+    }
     vf_adapt::Policy::cuda_12_9().with_environment()
 }
 
@@ -283,12 +312,13 @@ fn rewrite_options(
             };
             // sm_90a, sm_100f: the number is what counts, the variant has no meaning for Volta.
             let digits = num_str.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let target_sm = jitlink_target_sm();
             if let Ok(sm) = digits.parse::<u32>()
-                && sm > 70
+                && sm > target_sm
             {
                 original_arch = Some(format!("{prefix}{sm}"));
-                let new_opt = format!("-arch={prefix}70");
-                log::info(format_args!("arch: {prefix}{sm} -> {prefix}70"));
+                let new_opt = format!("-arch={prefix}{target_sm}");
+                log::info(format_args!("arch: {prefix}{sm} -> {prefix}{target_sm}"));
                 result.push(CString::new(new_opt).unwrap());
                 continue;
             }

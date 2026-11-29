@@ -118,7 +118,12 @@ fn print_stubs(stubs: &vf_adapt::Stubs) {
 
 fn adapt(input: &str, output: &str) -> Result<(), String> {
     let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-    let policy = Policy::default().with_environment();
+    let mut base = Policy::default();
+    #[cfg(target_arch = "aarch64")]
+    if !cfg!(test) {
+        base = Policy::cuda_12_6();
+    }
+    let policy = base.with_environment();
     let adapted = if bytes.starts_with(&fatbin::MAGIC.to_le_bytes()) {
         let fat = fatbin::parse(&bytes).map_err(|e| format!("{input}: {e}"))?;
         policy.adapt_fatbin(&fat).map_err(|e| format!("{input}: {e}"))?
@@ -222,7 +227,11 @@ fn translate(input: &str, output: &str, map: Option<&str>, report: Option<&str>)
     if !vf_fatbin::is_elf(&bytes) {
         return Err(format!("{input}: not a cubin (ELF file)"));
     }
-    let opts = vf_sass::translate::Options::from_environment();
+    let mut opts = vf_sass::translate::Options::from_environment();
+    #[cfg(target_arch = "aarch64")]
+    if !cfg!(test) && std::env::var_os("VF_DEVICE_SM").is_none() {
+        opts.target_sm = 72;
+    }
     let result = vf_sass::translate::translate_with_options(&bytes, map.is_some(), &opts)
         .map_err(|e| format!("{input}: {e}"))?;
     std::fs::write(output, &result.bytes).map_err(|e| format!("{output}: {e}"))?;

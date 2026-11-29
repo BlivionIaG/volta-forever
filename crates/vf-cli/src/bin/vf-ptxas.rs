@@ -40,6 +40,16 @@ fn backend() -> Result<PathBuf, String> {
                 .and_then(Path::parent)
                 .map(|dir| dir.join("bin/ptxas"))
                 .filter(|p| p.is_file())
+                .or_else(|| {
+                    [
+                        "/usr/local/cuda-12.9/bin/ptxas",
+                        "/usr/local/cuda-12.6/bin/ptxas",
+                        "/usr/local/cuda/bin/ptxas",
+                    ]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file())
+                })
                 .unwrap_or_else(|| PathBuf::from("/usr/local/cuda-12.9/bin/ptxas"))
         }
     };
@@ -65,8 +75,8 @@ fn target(name: &OsStr) -> Option<&'static str> {
         return None;
     }
     match prefix {
-        "sm" => Some("sm_70"),
-        "compute" => Some("compute_70"),
+        "sm" => Some(if cfg!(target_arch = "aarch64") { "sm_72" } else { "sm_70" }),
+        "compute" => Some(if cfg!(target_arch = "aarch64") { "compute_72" } else { "compute_70" }),
         _ => None,
     }
 }
@@ -154,7 +164,12 @@ fn compile(args: Vec<OsString>) -> Result<ExitCode, String> {
     {
         return Err(process.args(args).exec().to_string());
     }
-    let policy = Policy::cuda_12_9().with_environment();
+    let policy = if cfg!(target_arch = "aarch64") {
+        Policy::cuda_12_6()
+    } else {
+        Policy::cuda_12_9()
+    }
+    .with_environment();
     // The adapted inputs, and what the user called them.
     let mut retained = Vec::new();
     let mut names = Vec::new();
@@ -204,7 +219,11 @@ fn compile(args: Vec<OsString>) -> Result<ExitCode, String> {
         }
     }
     if !explicit_arch {
-        process.arg("-arch=sm_70");
+        process.arg(if cfg!(target_arch = "aarch64") {
+            "-arch=sm_72"
+        } else {
+            "-arch=sm_70"
+        });
     }
     if names.is_empty() {
         return Err(process.exec().to_string());
@@ -335,10 +354,16 @@ mod tests {
 
     #[test]
     fn recent_targets_retain_architecture_kind() {
+        let want_sm = if cfg!(target_arch = "aarch64") { "sm_72" } else { "sm_70" };
+        let want_compute = if cfg!(target_arch = "aarch64") {
+            "compute_72"
+        } else {
+            "compute_70"
+        };
         for name in ["sm_70", "sm_80", "sm_90a", "sm_120f"] {
-            assert_eq!(target(OsStr::new(name)), Some("sm_70"));
+            assert_eq!(target(OsStr::new(name)), Some(want_sm));
         }
-        assert_eq!(target(OsStr::new("compute_120")), Some("compute_70"));
+        assert_eq!(target(OsStr::new("compute_120")), Some(want_compute));
         for name in ["sm_60", "bad_80", "sm_8x"] {
             assert_eq!(target(OsStr::new(name)), None);
         }

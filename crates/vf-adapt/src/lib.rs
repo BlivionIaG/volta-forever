@@ -457,6 +457,17 @@ impl Policy {
         policy
     }
 
+    /// Offline CUDA 12.6 tools on Xavier (GV11B sm_72) accept PTX ISA through 8.5.
+    pub fn cuda_12_6() -> Self {
+        let mut policy = Self {
+            device_sm: 72,
+            ptx_max: (8, 5),
+            ..Self::default()
+        };
+        policy.lowering.reported_traps = false;
+        policy
+    }
+
     /// This policy with what the environment asks for. `VF_ALIGNED_ROWS=0`: do not take the rows
     /// that `ldmatrix` reads to be at multiples of 16; test their addresses when the code runs, for a
     /// program that does not follow the PTX manual there (slower: see `Policy::default`).

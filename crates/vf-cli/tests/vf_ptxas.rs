@@ -51,7 +51,8 @@ fn messages_name_the_inputs_as_given() {
     let dir = directory();
     let (output, messages) = run(&dir, &["-arch=sm_75", "-o", "out.cubin", "kernel.ptx"], &[]);
     assert_eq!(output.status.code(), Some(0), "{messages}");
-    assert!(messages.contains("input kernel.ptx: .target sm_70\n"), "{messages}");
+    let expect_sm = if cfg!(target_arch = "aarch64") { "72" } else { "70" };
+    assert!(messages.contains(&format!("input kernel.ptx: .target sm_{expect_sm}\n")), "{messages}");
     assert!(!messages.contains("/proc/self/fd"), "{messages}");
     fs::remove_dir_all(dir).unwrap();
 }
@@ -61,6 +62,7 @@ fn options_of_ptxas_13_5_take_their_value() {
     // (Until 2026-11-22 controls.txt was read as PTX, and so were true and memcheck; and `-O`
     // took the input that followed it for its value.)
     let dir = directory();
+    let expect_sm = if cfg!(target_arch = "aarch64") { "72" } else { "70" };
     let (output, messages) = run(
         &dir,
         &[
@@ -79,12 +81,12 @@ fn options_of_ptxas_13_5_take_their_value() {
     );
     assert_eq!(output.status.code(), Some(0), "{messages}");
     for line in [
-        "option -arch\nvalue sm_70\n",
+        &format!("option -arch\nvalue sm_{expect_sm}\n"),
         "option --apply-controls\ninput controls.txt: \n",
         "option -enable-func-clone-sc\nvalue true\n",
         "option --sanitize\nvalue memcheck\n",
         "option -o\nvalue out.cubin\n",
-        "input kernel.ptx: .target sm_70\n",
+        &format!("input kernel.ptx: .target sm_{expect_sm}\n"),
     ] {
         assert!(messages.contains(line), "{line:?} not in:\n{messages}");
     }
@@ -92,7 +94,7 @@ fn options_of_ptxas_13_5_take_their_value() {
     let (output, messages) = run(&dir, &["-arch=sm_75", "-O", "kernel.ptx"], &[]);
     assert_eq!(output.status.code(), Some(0), "{messages}");
     assert!(
-        messages.contains("option -O\ninput kernel.ptx: .target sm_70\n"),
+        messages.contains(&format!("option -O\ninput kernel.ptx: .target sm_{expect_sm}\n")),
         "{messages}"
     );
     fs::remove_dir_all(dir).unwrap();

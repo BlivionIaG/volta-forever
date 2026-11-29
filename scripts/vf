@@ -213,10 +213,20 @@ find_cuda12() {
         _cuda12_why="the toolkit of the source tree, where scripts/fetch-all.sh puts it$_nccl_alone"
         return 0
     fi
-    # System-installed CUDA 12.9.
+    # System-installed CUDA 12.9, CUDA 12.6 (Tegra / Jetson), or generic CUDA 12 symlink.
     if [ -f "/usr/local/cuda-12.9/lib64/libcublas.so.12" ]; then
         _cuda12=/usr/local/cuda-12.9/lib64
         _cuda12_why="the system's CUDA 12.9$_nccl_alone"
+        return 0
+    fi
+    if [ -f "/usr/local/cuda-12.6/lib64/libcublas.so.12" ]; then
+        _cuda12=/usr/local/cuda-12.6/lib64
+        _cuda12_why="the system's CUDA 12.6$_nccl_alone"
+        return 0
+    fi
+    if [ -f "/usr/local/cuda/lib64/libcublas.so.12" ]; then
+        _cuda12=/usr/local/cuda/lib64
+        _cuda12_why="the system's CUDA 12$_nccl_alone"
         return 0
     fi
     if [ -n "$_nccl_alone" ]; then
@@ -888,7 +898,7 @@ cmd_doctor() {
             done
             # (The Volta cards: Tesla V100 and V100S, Titan V, Quadro GV100. Run on the first.)
             case $_smi in
-                *V100*) ;;
+                *V100*|*Xavier*|*GV11B*) ;;
                 *"TITAN V"*|*"Titan V"*) echo "NOTICE a Volta card other than the Tesla V100: not tried" ;;
                 *) echo "NOTICE no Volta GPU found" ;;
             esac
