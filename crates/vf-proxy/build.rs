@@ -7,7 +7,13 @@ use std::{env, fs, path::Path};
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let symbols = fs::read_to_string(format!("{dir}/symbols/libcuda-580.178.04.txt")).unwrap();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let sym_file = if arch == "aarch64" {
+        "symbols/libcuda-540.5.0-r36-aarch64.txt"
+    } else {
+        "symbols/libcuda-580.178.04.txt"
+    };
+    let symbols = fs::read_to_string(format!("{dir}/{sym_file}")).unwrap();
     let names: Vec<&str> = symbols.split_whitespace().collect();
     let hooks = fs::read_to_string(format!("{dir}/src/hooks.rs")).unwrap();
     let hooked = |name: &str| hooks.contains(&format!("extern \"C\" fn {name}("));
@@ -30,19 +36,63 @@ fn main() {
             continue;
         }
         let offset = 8 * i;
-        writeln!(
-            out,
-            "#[unsafe(naked)]\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {name}() {{\n    \
-             core::arch::naked_asm!(\"jmp qword ptr [rip + {{reals}} + {offset}]\", reals = sym crate::REALS)\n}}"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "#[unsafe(naked)]\nunsafe extern \"C\" fn counted_{name}() {{\n    \
-             core::arch::naked_asm!(\"lock inc qword ptr [rip + {{counts}} + {offset}]\", \
-             \"jmp qword ptr [rip + {{reals}} + {offset}]\", counts = sym crate::COUNTS, reals = sym crate::REALS)\n}}"
-        )
-        .unwrap();
+        if arch == "aarch64" {
+            assert!(offset <= 32760, "REALS offset {offset} exceeds ldr #uimm12 range");
+            writeln!(
+                out,
+                "#[unsafe(naked)]\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {name}() {{\n    \
+                 core::arch::naked_asm!(\n        \
+                 \"adrp x16, {{reals}}\",\n        \
+                 \"add x16, x16, :lo12:{{reals}}\",\n        \
+                 \"ldr x16, [x16, #{offset}]\",\n        \
+                 \"br x16\",\n        \
+                 reals = sym crate::REALS,\n    )\n}}"
+            )
+            .unwrap();
+            let hi = (offset >> 12) & 0xfff;
+            let lo = offset & 0xfff;
+            let mut add_off = String::new();
+            if hi > 0 {
+                writeln!(add_off, "        \"add x16, x16, #{hi}, lsl #12\",").unwrap();
+            }
+            if lo > 0 {
+                writeln!(add_off, "        \"add x16, x16, #{lo}\",").unwrap();
+            }
+            writeln!(
+                out,
+                "#[unsafe(naked)]\nunsafe extern \"C\" fn counted_{name}() {{\n    \
+                 core::arch::naked_asm!(\n        \
+                 \"str x9, [sp, #-16]!\",\n        \
+                 \"adrp x16, {{counts}}\",\n        \
+                 \"add x16, x16, :lo12:{{counts}}\",\n{add_off}        \
+                 \"1: ldxr x17, [x16]\",\n        \
+                 \"add x17, x17, #1\",\n        \
+                 \"stxr w9, x17, [x16]\",\n        \
+                 \"cbnz w9, 1b\",\n        \
+                 \"ldr x9, [sp], #16\",\n        \
+                 \"adrp x16, {{reals}}\",\n        \
+                 \"add x16, x16, :lo12:{{reals}}\",\n        \
+                 \"ldr x16, [x16, #{offset}]\",\n        \
+                 \"br x16\",\n        \
+                 counts = sym crate::COUNTS,\n        \
+                 reals = sym crate::REALS,\n    )\n}}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "#[unsafe(naked)]\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {name}() {{\n    \
+                 core::arch::naked_asm!(\"jmp qword ptr [rip + {{reals}} + {offset}]\", reals = sym crate::REALS)\n}}"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "#[unsafe(naked)]\nunsafe extern \"C\" fn counted_{name}() {{\n    \
+                 core::arch::naked_asm!(\"lock inc qword ptr [rip + {{counts}} + {offset}]\", \
+                 \"jmp qword ptr [rip + {{reals}} + {offset}]\", counts = sym crate::COUNTS, reals = sym crate::REALS)\n}}"
+            )
+            .unwrap();
+        }
     }
     writeln!(
         out,

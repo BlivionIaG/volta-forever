@@ -154,10 +154,47 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 /// the hooked functions, or all functions when statistics are on.
 static OWN_ENTRY: OnceLock<HashMap<usize, usize>> = OnceLock::new();
 
+static DRIVER_VERSION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Queried real driver CUDA version (`0` if not yet initialized or unavailable).
+pub(crate) fn driver_version() -> i32 {
+    DRIVER_VERSION.load(Relaxed)
+}
+
+/// Maximum PTX ISA version accepted by NVIDIA's driver for a given `cuDriverGetVersion` integer.
+pub(crate) fn ptx_max_for_driver(version: i32) -> (u32, u32) {
+    if version >= 13000 {
+        (9, 0)
+    } else if version >= 12090 {
+        (8, 8)
+    } else if version >= 12080 {
+        (8, 7)
+    } else if version >= 12060 {
+        (8, 5)
+    } else if version >= 12020 {
+        (8, 2)
+    } else if version > 0 {
+        (8, 0)
+    } else {
+        (9, 0)
+    }
+}
+
 pub fn config() -> &'static Config {
     CONFIG.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
-        let (policy, safe_said) = vf_adapt::Policy::default().with_environment_said();
+        let mut base = vf_adapt::Policy::default();
+        #[cfg(target_arch = "aarch64")]
+        if !cfg!(test) {
+            base.device_sm = 72;
+        }
+        let drv = DRIVER_VERSION.load(Relaxed);
+        if drv > 0 {
+            base.ptx_max = ptx_max_for_driver(drv);
+        } else if cfg!(target_arch = "aarch64") && !cfg!(test) {
+            base.ptx_max = (8, 5);
+        }
+        let (policy, safe_said) = base.with_environment_said();
         let capability = policy.told_sm.map(|sm| ((sm / 10) as i32, (sm % 10) as i32));
         Config {
             adapt: var("VF_ADAPT").is_none_or(|v| v != "0"),
@@ -201,8 +238,9 @@ const TRACE_ONLY: [usize; 4] = [
 /// of them lead to NVIDIA's own, and a call by their exported name passes through their entry here,
 /// which calls NVIDIA's and returns its answer, having counted the call (`COUNTS`, for `VF_STATS`):
 /// every call of `fault` there returns at once (`fault::on`).
-pub(crate) const FAULT_ONLY: [usize; 27] = [
+pub(crate) const FAULT_ONLY: &[usize] = &[
     idx::cuCtxSynchronize,
+    #[cfg(not(target_arch = "aarch64"))]
     idx::cuCtxSynchronize_v2,
     idx::cuStreamSynchronize,
     idx::cuStreamSynchronize_ptsz,
@@ -260,7 +298,16 @@ fn real_library() -> Option<CString> {
     if cfg!(test) {
         return None;
     }
-    const DIRS: [&str; 4] = [
+    #[cfg(target_arch = "aarch64")]
+    const REAL_LIBCUDA_PATHS: [&str; 5] = [
+        "/usr/lib/aarch64-linux-gnu/nvidia",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/local/nvidia/lib64",
+    ];
+    #[cfg(not(target_arch = "aarch64"))]
+    const REAL_LIBCUDA_PATHS: [&str; 4] = [
         "/usr/lib/x86_64-linux-gnu",
         "/usr/lib64",
         "/usr/lib",
@@ -285,7 +332,7 @@ fn real_library() -> Option<CString> {
         .map(|v| format!("libcuda.so.{v}"))
         .chain(["libcuda.so.1".to_string()]);
     for name in names {
-        for dir in DIRS {
+        for dir in REAL_LIBCUDA_PATHS {
             let path = format!("{dir}/{name}");
             if usable(&path) {
                 return CString::new(path).ok();
@@ -297,15 +344,8 @@ fn real_library() -> Option<CString> {
 
 extern "C" fn init() {
     LOADED_IN.store(std::process::id(), Relaxed);
-    let config = config();
     log::open();
     summary::start();
-    if let Err(problem) = vf_adapt::requested_capability() {
-        log::warn(format_args!("{problem}"));
-    }
-    if let Some(said) = &config.safe_said {
-        log::warn(format_args!("{said}"));
-    }
     profile::open();
     let path = real_library();
     let handle = match &path {
@@ -335,6 +375,21 @@ extern "C" fn init() {
             },
             Relaxed,
         );
+    }
+    let drv_fn = REALS[idx::cuDriverGetVersion].load(Relaxed);
+    if drv_fn != not_supported as *const () as usize {
+        let mut version: i32 = 0;
+        let get_ver: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { std::mem::transmute(drv_fn) };
+        if unsafe { get_ver(&mut version) } == 0 && version > 0 {
+            DRIVER_VERSION.store(version, Relaxed);
+        }
+    }
+    let config = config();
+    if let Err(problem) = vf_adapt::requested_capability() {
+        log::warn(format_args!("{problem}"));
+    }
+    if let Some(said) = &config.safe_said {
+        log::warn(format_args!("{said}"));
     }
     // Hooked functions last: when NVIDIA exports one implementation under two names, lookups must
     // lead to the hook.
@@ -456,3 +511,16 @@ static INIT: extern "C" fn() = init;
 #[used]
 #[unsafe(link_section = ".fini_array")]
 static FINI: extern "C" fn() = fini;
+
+#[cfg(test)]
+mod driver_version_tests {
+    use super::ptx_max_for_driver;
+
+    #[test]
+    fn maps_driver_versions_to_ptx_max() {
+        assert_eq!(ptx_max_for_driver(12060), (8, 5));
+        assert_eq!(ptx_max_for_driver(12020), (8, 2));
+        assert_eq!(ptx_max_for_driver(12090), (8, 8));
+        assert_eq!(ptx_max_for_driver(13000), (9, 0));
+    }
+}

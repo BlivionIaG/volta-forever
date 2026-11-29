@@ -477,7 +477,10 @@ fn fitted_shared_attribute(kernel: usize, attribute: Attribute) -> Option<Attrib
     let capability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult =
         unsafe { std::mem::transmute(REALS[idx::cuDeviceComputeCapability].load(Relaxed)) };
     let (mut major, mut minor) = (0, 0);
-    if unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS || (major, minor) != (7, 0) {
+    let dev_sm = crate::config().policy.device_sm;
+    if unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS
+        || (major * 10 + minor) as u32 != dev_sm
+    {
         return None;
     }
     let name: unsafe extern "C" fn(*mut std::ffi::c_char, c_int, c_int) -> CUresult =

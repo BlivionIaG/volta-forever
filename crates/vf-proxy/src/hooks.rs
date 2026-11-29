@@ -79,8 +79,19 @@ pub unsafe extern "C" fn cuGetProcAddress(
     flags: u64,
 ) -> CUresult {
     let real = real!(cuGetProcAddress: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64) -> CUresult);
-    let result = unsafe { real(symbol, function, version, flags) };
-    unsafe { interpose(symbol, function, version, result) };
+    let mut used_version = version;
+    let mut result = unsafe { real(symbol, function, version, flags) };
+    let drv = crate::driver_version();
+    if config().adapt
+        && drv > 0
+        && drv < 13000
+        && version > drv
+        && (result != CUDA_SUCCESS || (!function.is_null() && unsafe { (*function).is_null() }))
+    {
+        used_version = drv;
+        result = unsafe { real(symbol, function, used_version, flags) };
+    }
+    unsafe { interpose(symbol, function, used_version, result) };
     result
 }
 
@@ -94,9 +105,54 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
 ) -> CUresult {
     let real = real!(cuGetProcAddress_v2:
         unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64, *mut c_void) -> CUresult);
-    let result = unsafe { real(symbol, function, version, flags, status) };
-    unsafe { interpose(symbol, function, version, result) };
+    let mut used_version = version;
+    let mut result = unsafe { real(symbol, function, version, flags, status) };
+    let drv = crate::driver_version();
+    if config().adapt
+        && drv > 0
+        && drv < 13000
+        && version > drv
+        && (result != CUDA_SUCCESS || (!function.is_null() && unsafe { (*function).is_null() }))
+    {
+        used_version = drv;
+        result = unsafe { real(symbol, function, used_version, flags, status) };
+    }
+    unsafe { interpose(symbol, function, used_version, result) };
     result
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuEventElapsedTime_v2(
+    milliseconds: *mut f32,
+    start: *mut c_void,
+    end: *mut c_void,
+) -> CUresult {
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let real = real!(cuEventElapsedTime_v2: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CUresult);
+        unsafe { real(milliseconds, start, end) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let real = real!(cuEventElapsedTime: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CUresult);
+        unsafe { real(milliseconds, start, end) }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuCtxCreate_v4(
+    pctx: *mut *mut c_void,
+    ctx_create_params: *mut c_void,
+    flags: c_uint,
+    dev: c_int,
+) -> CUresult {
+    let drv = crate::driver_version();
+    if ctx_create_params.is_null() && config().adapt && drv > 0 && drv < 13000 {
+        let real = real!(cuCtxCreate_v2: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> CUresult);
+        return unsafe { real(pctx, flags, dev) };
+    }
+    let real = real!(cuCtxCreate_v4: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint, c_int) -> CUresult);
+    unsafe { real(pctx, ctx_create_params, flags, dev) }
 }
 
 // ---- device capability -----------------------------------------------------------------------------
@@ -111,23 +167,45 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> CUresult {
-    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym device_attribute)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym device_attribute);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x3, x30", "b {body}", body = sym device_attribute);
 }
 
 unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, device: c_int, caller: usize) -> CUresult {
     let real = real!(cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CUresult);
     let result = unsafe { real(value, attribute, device) };
     if result != CUDA_SUCCESS || value.is_null() {
+        // Older drivers (e.g. Tegra 540.5.0 / CUDA 12.6) reject CUDA 12.7-13.0 device attributes
+        // (136..=147, e.g. cudaDevAttrGpuPciDeviceId=139) with CUDA_ERROR_INVALID_VALUE (1),
+        // causing CUDA 13 cudart initialization to fail. Report 0 (unsupported) on valid devices.
+        let drv = crate::driver_version();
+        if result == 1
+            && !value.is_null()
+            && config().adapt
+            && drv > 0
+            && drv < 12070
+            && (136..=147).contains(&attribute)
+        {
+            let mut probe = 0;
+            if unsafe { real(&mut probe, ATTRIBUTE_CAPABILITY_MAJOR, device) } == CUDA_SUCCESS {
+                unsafe { *value = 0 };
+                return CUDA_SUCCESS;
+            }
+        }
         return result;
     }
     if !matches!(attribute, ATTRIBUTE_CAPABILITY_MAJOR | ATTRIBUTE_CAPABILITY_MINOR) {
         return result;
     }
+    let phys_sm = crate::config().policy.device_sm as c_int;
+    let (phys_maj, phys_min) = (phys_sm / 10, phys_sm % 10);
     // A single attribute cannot identify Volta: Turing shares its major, Ampere can share its minor.
     let (physical, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
-        (7, ATTRIBUTE_CAPABILITY_MINOR, 0)
+        (phys_maj, ATTRIBUTE_CAPABILITY_MINOR, phys_min)
     } else {
-        (0, ATTRIBUTE_CAPABILITY_MAJOR, 7)
+        (phys_min, ATTRIBUTE_CAPABILITY_MAJOR, phys_maj)
     };
     if unsafe { *value } != physical {
         return result;
@@ -150,16 +228,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, device: c_int) -> CUresult {
-    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym device_capability)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym device_capability);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x3, x30", "b {body}", body = sym device_capability);
 }
 
 unsafe extern "C" fn device_capability(major: *mut c_int, minor: *mut c_int, device: c_int, caller: usize) -> CUresult {
     let real = real!(cuDeviceComputeCapability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult);
     let result = unsafe { real(major, minor, device) };
+    let phys_sm = crate::config().policy.device_sm as c_int;
     if result == CUDA_SUCCESS
         && !major.is_null()
         && !minor.is_null()
-        && unsafe { (*major, *minor) } == (7, 0)
+        && unsafe { (*major, *minor) } == (phys_sm / 10, phys_sm % 10)
         && let Some((reported_major, reported_minor)) = callers::device_capability(caller)
     {
         unsafe {
@@ -256,7 +338,10 @@ unsafe fn versions(
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuFuncGetAttribute(value: *mut c_int, attribute: c_int, function: *mut c_void) -> CUresult {
-    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym function_attribute)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {body}", body = sym function_attribute);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x3, x30", "b {body}", body = sym function_attribute);
 }
 
 unsafe extern "C" fn function_attribute(
@@ -297,7 +382,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
     kernel: *mut c_void,
     device: c_int,
 ) -> CUresult {
-    core::arch::naked_asm!("mov r8, [rsp]", "jmp {body}", body = sym kernel_attribute)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {body}", body = sym kernel_attribute);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x4, x30", "b {body}", body = sym kernel_attribute);
 }
 
 unsafe extern "C" fn kernel_attribute(
@@ -344,6 +432,7 @@ fn noted_caller() -> usize {
 /// The body of an exported function whose arguments leave no register for the address it will
 /// return to: that address is noted for the thread (`noted_caller`) by a call that keeps the
 /// arguments where they are, in their registers and on the stack, then `$body` is jumped to.
+#[cfg(target_arch = "x86_64")]
 macro_rules! noting_caller {
     ($body:path) => {
         core::arch::naked_asm!(
@@ -365,6 +454,29 @@ macro_rules! noting_caller {
             "pop rsi",
             "pop rdi",
             "jmp {body}",
+            note = sym note_caller,
+            body = sym $body,
+        )
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+macro_rules! noting_caller {
+    ($body:path) => {
+        core::arch::naked_asm!(
+            "stp x0, x1, [sp, #-80]!",
+            "stp x2, x3, [sp, #16]",
+            "stp x4, x5, [sp, #32]",
+            "stp x6, x7, [sp, #48]",
+            "stp x8, x30, [sp, #64]",
+            "mov x0, x30",
+            "bl {note}",
+            "ldp x8, x30, [sp, #64]",
+            "ldp x6, x7, [sp, #48]",
+            "ldp x4, x5, [sp, #32]",
+            "ldp x2, x3, [sp, #16]",
+            "ldp x0, x1, [sp], #80",
+            "b {body}",
             note = sym note_caller,
             body = sym $body,
         )
@@ -824,7 +936,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> CUresult {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load_data)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load_data);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x2, x30", "b {body}", body = sym module_load_data);
 }
 
 unsafe extern "C" fn module_load_data(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
@@ -851,7 +966,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
     options: *mut c_int,
     values: *mut *mut c_void,
 ) -> CUresult {
-    core::arch::naked_asm!("mov r9, [rsp]", "jmp {body}", body = sym module_load_data_ex)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {body}", body = sym module_load_data_ex);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x5, x30", "b {body}", body = sym module_load_data_ex);
 }
 
 unsafe extern "C" fn module_load_data_ex(
@@ -879,7 +997,10 @@ unsafe extern "C" fn module_load_data_ex(
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleLoadFatBinary(module: *mut *mut c_void, image: *const c_void) -> CUresult {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load_fat_binary)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load_fat_binary);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x2, x30", "b {body}", body = sym module_load_fat_binary);
 }
 
 unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
@@ -900,7 +1021,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, path: *const c_char) -> CUresult {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym module_load);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x2, x30", "b {body}", body = sym module_load);
 }
 
 unsafe extern "C" fn module_load(module: *mut *mut c_void, path: *const c_char, caller: usize) -> CUresult {
@@ -1929,7 +2053,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuLibraryGetModule(module: *mut *mut c_void, library: *mut c_void) -> CUresult {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym library_get_module)
+    #[cfg(target_arch = "x86_64")]
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {body}", body = sym library_get_module);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::naked_asm!("mov x2, x30", "b {body}", body = sym library_get_module);
 }
 
 unsafe extern "C" fn library_get_module(module: *mut *mut c_void, library: *mut c_void, caller: usize) -> CUresult {
@@ -3264,10 +3391,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
         return guard::allows_run(params.first.function, call);
     }
     // A library's kernel runs in the context that the node names, when it names one: on its device.
-    let device_of = real!(cuCtxGetDevice_v2: unsafe extern "C" fn(*mut c_int, *mut c_void) -> CUresult);
-    let mut device = -1;
-    if !params.context.is_null() && unsafe { device_of(&mut device, params.context) } == CUDA_SUCCESS {
-        return guard::allows_run_on(params.kernel, call, device);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let device_of = real!(cuCtxGetDevice_v2: unsafe extern "C" fn(*mut c_int, *mut c_void) -> CUresult);
+        let mut device = -1;
+        if !params.context.is_null() && unsafe { device_of(&mut device, params.context) } == CUDA_SUCCESS {
+            return guard::allows_run_on(params.kernel, call, device);
+        }
     }
     guard::allows_run(params.kernel, call)
 }
@@ -3642,6 +3772,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
     result
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuCtxSynchronize_v2(context: *mut c_void) -> CUresult {
     let real = real!(cuCtxSynchronize_v2: StreamCall);

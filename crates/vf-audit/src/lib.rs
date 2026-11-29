@@ -293,7 +293,8 @@ fn is_own_library(cookie: usize) -> bool {
 
 // --- rtld-audit interface ---
 
-// The x86_64 callbacks used here have the same ABI for audit versions 1 and 2.
+// The la_version/la_objopen/la_objclose/la_objsearch/la_symbind64 callbacks used here have the
+// same ABI on x86_64 and aarch64 for audit versions 1 and 2 (LA_SYMB_NOPLTENTER skips pltenter).
 const LAV_CURRENT: libc::c_uint = 2;
 /// `la_objopen` flags: bindings to, and from, this object are reported to `la_symbind64`.
 const LA_FLG_BINDTO: libc::c_uint = 1;
@@ -327,7 +328,7 @@ pub unsafe extern "C" fn la_objopen(
     // Get the library's name from the link_map.
     // struct link_map { l_addr, l_name, ... }
     // l_name is at offset sizeof(ElfW(Addr)) on the struct.
-    // On x86_64: offset 8.
+    // On x86_64 and aarch64 (LP64 glibc): offset 8.
     let l_name_ptr: *const *const libc::c_char =
         unsafe { (map as *const u8).add(std::mem::size_of::<usize>()) as *const _ };
     let l_name = unsafe { *l_name_ptr };
@@ -410,7 +411,7 @@ unsafe extern "C" fn nvml_device_get_cuda_compute_capability(
     if status == 0
         && !major.is_null()
         && !minor.is_null()
-        && unsafe { (*major, *minor) } == (7, 0)
+        && matches!(unsafe { (*major, *minor) }, (7, 0) | (7, 2))
         && let Some(sm) = state().nvml_sm
     {
         unsafe {

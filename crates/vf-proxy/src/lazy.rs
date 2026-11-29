@@ -168,7 +168,7 @@ fn extract_ptx_from_adapted(data: &[u8]) -> Option<Vec<u8>> {
             // Parse the fat binary and find the PTX entry for sm_70.
             let fat = fatbin::parse(data).ok()?;
             for entry in &fat.entries {
-                if entry.kind() == fatbin::KIND_PTX && entry.sm() <= 70 {
+                if entry.kind() == fatbin::KIND_PTX && entry.sm() <= crate::config().policy.device_sm {
                     let payload = entry.payload().ok()?;
                     return Some(payload.into_owned());
                 }

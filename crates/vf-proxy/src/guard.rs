@@ -170,6 +170,7 @@ pub fn allows_run(handle: *mut c_void, call: &str) -> bool {
 
 /// `allows_run`, for a kernel node of a graph that names a library's kernel and the context of
 /// `device`.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
 pub fn allows_run_on(handle: *mut c_void, call: &str, device: c_int) -> bool {
     allows_where(handle, call, Some(device), true)

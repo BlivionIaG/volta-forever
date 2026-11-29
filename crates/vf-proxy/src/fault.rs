@@ -933,6 +933,7 @@ pub enum Scope {
     /// The current context (`cuCtxSynchronize`).
     Context,
     /// A context named (`cuCtxSynchronize_v2`; null: the current one).
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     Named(*mut c_void),
     /// A stream, and whether its null is the thread's own (`_ptsz`).
     Stream(*mut c_void, bool),
