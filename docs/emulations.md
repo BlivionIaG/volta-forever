@@ -552,7 +552,8 @@ MXF8F6F4 row of section 8 shows how much on E4M3 operands).
 **Test cases.** `tests/gpu/run.sh`: `fp8` (19 kernels, 0 wrong) and `fp8-bits` (all 65,536
 operand pairs for `cvt.rn.{f16x2,bf16x2}.{e4m3x2,e5m2x2}` pinned bit-for-bit including NaN
 payloads, plus single plain `m16n8k32` and `kind::mxf8f6f4` products exercising all 14 E4M3
-subnormal bytes). Tests cover every byte pair decoded, conversions at and around every value
+subnormal bytes, plus 16 sets of 131,072 `kind::mxf8f6f4` sums of 32 products, the four pairs
+of types, against the words of the layer before pull request #12: section 8). Tests cover every byte pair decoded, conversions at and around every value
 and halfway point of both formats, products of the three type combinations, and operands
 from `ldmatrix`.
 
@@ -663,7 +664,8 @@ subnormal byte times a nonzero byte in one of Volta's steps where that product i
 by the exponents of its operands; divided by 256, such a byte is a subnormal half, whose
 exponent field reads `2^-14` where its value is `2^-15` to `2^-17`. No sum without such a byte
 changed (0 of 190,285). So the `e4m3` operand of a mixed product keeps its exact halves
-(`mul.rn.f16x2` by 256), and those products give the bits they gave before.
+(`mul.rn.f16x2` by 256), and those products give the bits they gave before. `fp8-bits`
+(`tests/gpu/run.sh`) compares the four pairs of types on these sets with those words.
 
 ### Scale distribution
 

@@ -1,6 +1,6 @@
 // fp8_bits.c: bit-exact V100 checks for FP8 decodes and subnormal E4M3 m16n8k32 products.
 //
-// usage: fp8_bits [-d GPU] K_FP8_BITS_PTX K_MMA_SCALED_FORMS_PTX
+// usage: fp8_bits [-d GPU] K_FP8_BITS_PTX K_MMA_SCALED_FORMS_PTX K_MXF8_SUMS_PTX
 //
 // Checks:
 //   1. All 256 x 256 (65,536) input byte pairs for cvt.rn.{f16x2,bf16x2}.{e4m3x2,e5m2x2},
@@ -13,6 +13,9 @@
 //      All sums are constructed to be exact in f32 and checked bit-for-bit (uint32_t == uint32_t),
 //      proving Volta's HMMA takes all 14 f16 subnormal inputs without FTZ so deferred 2^8 UE8M0
 //      scale folding is bit-exact on hardware.
+//   3. Sums of 32 kind::mxf8f6f4 products, most not exact in f32, for the four pairs of operand
+//      types (k_mxf8_sums.135.sm120a.ptx), against main's words: their last bits are those of
+//      Volta's tensor cores in the layer's order of summation (SUM_HASH below).
 //
 // Environment: DRVRUN_LIBCUDA (library to load, default libcuda.so.1).
 #define _GNU_SOURCE
@@ -253,11 +256,113 @@ static int run_mma_batch(
     return wrong;
 }
 
+// Check 3. Each set is 1,024 warps of one m16n8k32 product (C = +0) whose bytes come from a
+// xorshift32 generator seeded with 0x9e3779b9 ^ (16 * set + types):
+//   0 every encoding; 1 finite; 2 cancelling: finite, and the second half of k repeats the first
+//   with B's sign flipped, but k = 31; 3 the two smallest and the two largest exponents, finite.
+// The scale bytes are the same in every byte and lane of a warp: 0 and 254 in warp 5 of every
+// 16, 254 and 0 in warp 11, else 117..137 each from the generator.
+// SUM_HASH: the FNV-1a hash (64 bits, of the 32-bit words in the order D[warp][row][column]) of
+// each set's 131,072 results as main's layer gave them before pull request #12 (commit acd2da0;
+// its lowering of these products is the same up to 58adaa0), measured on Tesla V100-SXM2-32GB
+// cards on 2026-11-30, three times on two cards, with the same hashes. They are not computed
+// here: no host model gives the last bits of Volta's tensor cores. Halves of the E4M3 operand
+// divided by 256 when the other is E5M2 (subnormal halves for its subnormal bytes) gave other
+// words in 718 of the 1,048,576 results of the sets of mixed types, 1 or 2 units in the last
+// place for most: 7 of those 8 sets fail with that layer.
+static const char* const SUM_TYPES[4] = { "e4m3_e4m3", "e4m3_e5m2", "e5m2_e4m3", "e5m2_e5m2" };
+static const char* const SUM_SETS[4] = { "every", "finite", "cancel", "wide" };
+static const uint64_t SUM_HASH[4][4] = {
+    { 0x41fea84feefff69cull, 0x4f8149ee55f56b6bull, 0xc5c6e304fdfff12eull, 0x37bc44c8ffb7a6aeull },
+    { 0x5e1e72a2880374dbull, 0xc5e51704c9265c14ull, 0xe91be648dfee322dull, 0xccd12676b99b9ae9ull },
+    { 0x71f452a885842129ull, 0x6a70df6011c91f8bull, 0x2bdf4f93c00ff09full, 0xf6d1b6797c608cc6ull },
+    { 0xc6c042c7554fe0c5ull, 0xab6ea37751d008c3ull, 0x06a686df9056b694ull, 0xc858fb150e04742eull },
+};
+enum { SUM_WARPS = 1024 };
+static uint32_t xs;
+static uint32_t xs_next(void) { xs ^= xs << 13; xs ^= xs >> 17; xs ^= xs << 5; return xs; }
+// One byte of the set (0 every encoding, 1 finite, 3 smallest and largest exponents).
+static uint8_t sum_byte(int set, int e5m2) {
+    for (;;) {
+        uint8_t b = (uint8_t)(xs_next() & 0xffu);
+        if (set == 0) return b;
+        if (e5m2 ? (b & 0x7cu) == 0x7cu : (b & 0x7fu) == 0x7fu) continue;
+        unsigned e = e5m2 ? (b >> 2) & 31u : (b >> 3) & 15u, top = e5m2 ? 30u : 15u;
+        if (set == 3 && !(e <= 1 || e >= top - 1)) continue;
+        return b;
+    }
+}
+
+static int check_sums(CUmodule mod) {
+    size_t in_words = (size_t)SUM_WARPS * 32 * 12, out_words = (size_t)SUM_WARPS * 128;
+    uint32_t* h_in = malloc(in_words * 4);
+    uint32_t* h_out = malloc(out_words * 4);
+    if (!h_in || !h_out) exit(2);
+    CUdeviceptr d_in, d_out;
+    CK(cuMemAlloc_v2(&d_in, in_words * 4));
+    CK(cuMemAlloc_v2(&d_out, out_words * 4));
+    static const uint32_t C[16][8];
+    int wrong = 0;
+    for (int set = 0; set < 4; set++)
+        for (int t = 0; t < 4; t++) {
+            int a_e5m2 = t >= 2, b_e5m2 = t & 1, kind = set == 2 ? 1 : set;
+            xs = 0x9e3779b9u ^ (uint32_t)(set * 16 + t);
+            for (int w = 0; w < SUM_WARPS; w++) {
+                uint8_t A[16][32], B[32][8];
+                for (int m = 0; m < 16; m++)
+                    for (int k = 0; k < 32; k++) A[m][k] = sum_byte(kind, a_e5m2);
+                for (int n = 0; n < 8; n++)
+                    for (int k = 0; k < 32; k++) B[k][n] = sum_byte(kind, b_e5m2);
+                if (set == 2) {
+                    for (int m = 0; m < 16; m++)
+                        for (int k = 0; k < 16; k++) A[m][16 + k] = A[m][k];
+                    for (int n = 0; n < 8; n++)
+                        for (int k = 0; k < 15; k++) B[16 + k][n] = B[k][n] ^ 0x80u;
+                }
+                uint32_t sa, sb;
+                if (w % 16 == 5) { sa = 0; sb = 254; }
+                else if (w % 16 == 11) { sa = 254; sb = 0; }
+                else { sa = 117 + xs_next() % 21; sb = 117 + xs_next() % 21; }
+                pack_mma_case(h_in + (size_t)w * 32 * 12, 12, A, B, C, sa * 0x01010101u, sb * 0x01010101u, 1);
+            }
+            char name[64];
+            snprintf(name, sizeof name, "f8_sums_mxf8_%s", SUM_TYPES[t]);
+            CUfunction fn;
+            CK(cuModuleGetFunction(&fn, mod, name));
+            CK(cuMemcpyHtoD_v2(d_in, h_in, in_words * 4));
+            void* args[] = { &d_in, &d_out };
+            CK(cuLaunchKernel(fn, SUM_WARPS, 1, 1, 32, 1, 1, 0, NULL, args, NULL));
+            CK(cuCtxSynchronize());
+            CK(cuMemcpyDtoH_v2(h_out, d_out, out_words * 4));
+            uint64_t hash = 1469598103934665603ull;
+            for (int w = 0; w < SUM_WARPS; w++)
+                for (int m = 0; m < 16; m++)
+                    for (int n = 0; n < 8; n++) {
+                        int lane = (m % 8) * 4 + n / 2, r = (m >= 8 ? 2 : 0) + (n & 1);
+                        hash ^= h_out[((size_t)w * 32 + lane) * 4 + r];
+                        hash *= 1099511628211ull;
+                    }
+            int same = hash == SUM_HASH[set][t];
+            printf("sums   %-26s %-6s %d results, hash %016llx, %s\n", name, SUM_SETS[set], SUM_WARPS * 128,
+                   (unsigned long long)hash, same ? "main's" : "NOT main's");
+            if (!same) {
+                fprintf(stderr, "MISMATCH %s set %s: hash %016llx, main's %016llx\n", name, SUM_SETS[set],
+                        (unsigned long long)hash, (unsigned long long)SUM_HASH[set][t]);
+                wrong++;
+            }
+        }
+    CK(cuMemFree_v2(d_in));
+    CK(cuMemFree_v2(d_out));
+    free(h_in);
+    free(h_out);
+    return wrong;
+}
+
 int main(int argc, char** argv) {
     int dev_id = 0, argi = 1;
     if (argc > 2 && strcmp(argv[1], "-d") == 0) { dev_id = atoi(argv[2]); argi = 3; }
-    if (argc - argi != 2) {
-        fprintf(stderr, "usage: %s [-d GPU] K_FP8_BITS_PTX K_MMA_SCALED_FORMS_PTX\n", argv[0]);
+    if (argc - argi != 3) {
+        fprintf(stderr, "usage: %s [-d GPU] K_FP8_BITS_PTX K_MMA_SCALED_FORMS_PTX K_MXF8_SUMS_PTX\n", argv[0]);
         return 2;
     }
     const char* libname = getenv("DRVRUN_LIBCUDA");
@@ -278,9 +383,11 @@ int main(int argc, char** argv) {
 
     char* ptx_bits = slurp(argv[argi]);
     char* ptx_scaled = slurp(argv[argi + 1]);
-    CUmodule mod_bits, mod_scaled;
+    char* ptx_sums = slurp(argv[argi + 2]);
+    CUmodule mod_bits, mod_scaled, mod_sums;
     CK(cuModuleLoadDataEx(&mod_bits, ptx_bits, 0, NULL, NULL));
     CK(cuModuleLoadDataEx(&mod_scaled, ptx_scaled, 0, NULL, NULL));
+    CK(cuModuleLoadDataEx(&mod_sums, ptx_sums, 0, NULL, NULL));
 
     CUdeviceptr d_in, d_out;
     CK(cuMemAlloc_v2(&d_in, 1024 * 1024));
@@ -398,12 +505,15 @@ int main(int argc, char** argv) {
 
     free(in_plain); free(in_scaled); free(exp_plain); free(exp_scaled); free(out_plain); free(out_scaled);
     free(in_mix_ab); free(in_mix_ba); free(exp_mix_ab); free(exp_mix_ba);
-    free(ptx_bits); free(ptx_scaled);
     CK(cuMemFree_v2(d_in)); CK(cuMemFree_v2(d_out));
+
+    fails += check_sums(mod_sums);
+    free(ptx_bits); free(ptx_scaled); free(ptx_sums);
     CK(cuCtxDestroy_v2(ctx));
 
     if (fails == 0) {
-        printf("PASS fp8-bits: 262144 decode pairs + 14-subnormal plain/mxf8 products exact\n");
+        printf("PASS fp8-bits: 262144 decode pairs + 14-subnormal plain/mxf8 products exact"
+               " + 16 sets of mxf8f6f4 sums equal to main's\n");
         return 0;
     }
     printf("FAIL fp8-bits: %d mismatches\n", fails);
