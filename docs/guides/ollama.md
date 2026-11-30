@@ -57,7 +57,8 @@ instructions (`emulated in ...`), and no kernel refused.
 The measurements below were made with `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_CONTEXT_LENGTH=32768`, and
 `OLLAMA_FLASH_ATTENTION=1` (and `0` for the first model), greedy requests (`temperature` 0,
 `top_k` 1, `seed` 1) in raw mode (the vision model with its chat template), each with
-`prompt_eval_cached_count` 0 (Ollama reuses a prompt it has seen).
+`prompt_eval_cached_count` 0 (Ollama reuses a prompt it has seen), except the vision model's: with
+its chat template every prompt reused the first 3 or 4 tokens of the template.
 
 ## 4. Speed
 
