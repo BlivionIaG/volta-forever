@@ -2221,3 +2221,78 @@ fn uflo_imm_and_urz_forms_announce_write_without_read_barrier() {
         }
     }
 }
+
+/// `k_uflo.imm.sm75.cubin` (`tests/kernels/translate/make_uflo_imm.py`, from the compiler's
+/// `k_uflo.sm75.cubin`) is the immediate form of `UFLO` in a whole kernel: the two `UFLO`s of
+/// `k_uflo_imm` read 0xf0001234 in place of the uniform register that holds the kernel's argument,
+/// and no other byte differs. Each becomes `FLO` of that immediate, which reads no register and
+/// says when it writes (ARRIVES), with the next instruction waiting for it, at every borrow mode.
+/// The kernel runs on a V100 against its native build and the CPU (`translated-uflo-imm`).
+#[test]
+fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
+    const X: u128 = 0xf000_1234;
+    let compiled = include_bytes!("../../../../tests/kernels/translate/k_uflo.sm75.cubin");
+    let made = include_bytes!("../../../../tests/kernels/translate/k_uflo.imm.sm75.cubin");
+    let text = |data: &[u8]| {
+        let elf = crate::elf::Elf::parse(data).unwrap();
+        elf.sections[elf.section(".text.k_uflo_imm").unwrap()].data.clone()
+    };
+    let (before, after) = (text(compiled), text(made));
+    let word = |code: &[u8], at: usize| u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
+    let differ: Vec<usize> = compiled
+        .iter()
+        .zip(made.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!((compiled.len(), differ.len()), (made.len(), 8), "{differ:?}");
+    let mut dec75 = Decoder::new(75);
+    for at in [0x20, 0x30] {
+        let (old, new) = (word(&before, at), word(&after, at));
+        assert_eq!(dec75.decode(old).unwrap().name, "uflo__URURUR_URURUR");
+        assert_eq!(dec75.decode(new).unwrap().name, "uflo__URuIUR_URuIR");
+        assert_eq!((new >> 32) & 0xffff_ffff, X);
+        assert_eq!(
+            new >> 64,
+            old >> 64,
+            "the modifiers and the control bits are the compiler's"
+        );
+    }
+    let mut dec70 = Decoder::new(70);
+    for borrow in [BORROW_DEFAULT, 0, 1, 3, 8] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let result = translate_with_options(made, true, &opts).unwrap();
+        assert!(
+            result.report.iter().all(|function| function.refused.is_none()),
+            "VF_BORROW={borrow}"
+        );
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let code = &out.sections[out.section(".text.k_uflo_imm").unwrap()].data;
+        let map = result.map.unwrap();
+        for origin in [0x20u64, 0x30] {
+            let (_, new, _, _) = map
+                .iter()
+                .find(|(f, _, old, what)| f == "k_uflo_imm" && *old == origin && what == "ordinary registers")
+                .unwrap();
+            let w = word(code, *new as usize);
+            assert_eq!(
+                dec70.decode(w).unwrap().name,
+                "flo__RuIR_RIR",
+                "VF_BORROW={borrow} +{origin:#x}"
+            );
+            assert_eq!((w >> 32) & 0xffff_ffff, X);
+            assert_eq!(
+                (w >> WRITE_BARRIER) & 7,
+                u128::from(ARRIVES),
+                "VF_BORROW={borrow} +{origin:#x}"
+            );
+            assert_eq!((w >> READ_BARRIER) & 7, 7, "VF_BORROW={borrow} +{origin:#x}");
+            let next = word(code, *new as usize + 16);
+            assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +{origin:#x}");
+        }
+    }
+}

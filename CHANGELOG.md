@@ -92,6 +92,14 @@
   k_mxf8_sums.cu`). Seven of those sets fail when the `e4m3` operand of a product of mixed types
   is decoded to its values divided by 256.
 - `crates/vf-sass` (`rule.rs`, `translate/tests.rs`), `tests/kernels/translate/k_uflo.cu` (`.sm70.cubin`, `.sm75.cubin`), `tests/kernels/translate/diffrun.c`, `tests/gpu/run.sh` (`translated-k_uflo`, `translated-uflo-borrow8`), `reference/validate.py`, and `reference/controls.py` (`late_rule_nowait` in `CONTROLS`, `late_writer` in `BORROW_CONTROLS`, both wired into `tests/sass/controls.sh`): verify `UFLO` encodings (`U32`, signed, `.SH`, `uImm`, `URZ` source/dest) against `nvdisasm` and physical V100 `diffrun` (`default`, `0`, `1`, `8`), assert `WRITE_BARRIER = ARRIVES`, distinct `READ_BARRIER`, and `stall >= 2` waits, and verify the late-writer scoreboard and wait rules against `controls.py` / `tests/sass/controls.sh` (`119` controls across `18` checked-in cubins: `0` holes; `late_rule_nowait` also exercised on Strata `0039.sm_75.cubin`).
+- `tests/kernels/translate/make_uflo_imm.py` makes `k_uflo.imm.sm75.cubin` from nvcc's build of
+  `k_uflo.cu` (the command is in its docstring), byte for byte: the two `UFLO`s of `k_uflo_imm`
+  (`.U32`, and `.SH` signed) read an immediate, the value of the kernel's argument, in place of the
+  uniform register that holds it. Compilers fold `FLO` of a constant and do not write that form
+  (`uflo__URuIUR_URuIR`), and the rule sample has none. A unit test translates the file at five
+  levels of borrowing; `tests/gpu/run.sh` (`translated-uflo-imm`, by default and at `VF_BORROW=8`:
+  241 cases) runs it against the native sm_70 build and what the CPU computes, as the kernels of
+  `k_uflo.cu` that the compiler makes now are too.
 
 ## 0.1.6 (2026-11-25)
 

@@ -823,7 +823,7 @@ layer, and each kernel must give what the sm_70 build gives on the same inputs. 
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
 
-Fourteen source files, 73 kernels: all the same as their native builds. They cover uniform
+Fourteen source files, 74 kernels: all the same as their native builds. They cover uniform
 registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
 conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
 `UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), `UFLO` (`k_uflo.cu`), and loads with a
@@ -831,7 +831,7 @@ cache hint (`k_hints.cu`, also against what the CPU computes), one kind of rewri
 (`k_fence.cu`, a comparison of doubles read by a branch behind a fence, is there for the
 validator and its controls, section 8; the suite does not run it.)
 
-Three of the files run a second time from a cubin changed by hand into something that compilers
+Four of the files run a second time from a cubin changed by hand into something that compilers
 do not write, or write rarely, and that a translation must still get right:
 
 - the seven memory kernels with another, equivalent schedule
@@ -854,6 +854,11 @@ do not write, or write rarely, and that a translation must still get right:
   products do: the load keeps its batch when it loses its hint, by default and where it is made
   to say when it has read a borrowed register (`VF_BORROW=1`). ptxas makes no such load; cuBLASLt
   13's `turing_sgemm` and cuBLASLt 12.9's `volta_sgemm` have them in the same places.
+- `k_uflo_imm` with its two `UFLO`s (`.U32`, and `.SH` signed) reading an immediate, the value of
+  its argument, in place of the uniform register that holds it
+  (`tests/kernels/translate/make_uflo_imm.py`), by default and at `VF_BORROW=8`, also against what
+  the CPU computes: the rule `uflo__URuIUR_URuIR -> flo__RuIR_RIR` on a whole kernel. Compilers
+  fold `FLO` of a constant, and none of the 37 `UFLO`s of the rule sample has an immediate.
 
 ### Rewritten instructions against host models
 
