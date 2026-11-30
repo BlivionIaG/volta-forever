@@ -196,7 +196,14 @@ are saved.
 **Waits.** The program may still be writing a register that the translation takes: the first
 write of a borrowed register waits for the scoreboards on which the program writes it late. An
 added instruction that writes a borrowed register late names a scoreboard, and what follows
-waits for it; one that reads a borrowed register late says when it has read.
+waits for it; one that reads a borrowed register late says when it has read. An instruction of
+the program that a rule makes into a late writer of a borrowed register (`S2R` of `S2UR`, `FLO`
+of `UFLO`) names a scoreboard too: the rule of validate.py that objects to one without a write
+scoreboard, `R3a`, looks at every `MIO_FAST` and `MIO_SLOW` instruction of the translation,
+whatever made it. The control `late_writer` takes that scoreboard away and is objected to in
+every cubin whose translation it changes: by `R3a`, by the check of a late writer made of an
+instruction that names no scoreboard (below) where it is the `FLO` of a `UFLO`, and where it is
+the `S2R` of a lane that a matrix sequence adds, by the rule of that sequence.
 
 **The frame.** A function that has no register for its uniform values keeps them in its thread's
 local memory. The attributes of the function are raised by the size of the frame; the stack
@@ -276,6 +283,14 @@ with the next instruction waiting, and the distances between the steps and after
   for.
 - A wait comes two cycles or more after the instruction that names its scoreboard (native code
   has no closer pair, and on a V100 a wait one cycle after does not wait).
+- A late writer (`MIO_FAST`, `MIO_SLOW`) that a rule makes of an instruction that writes at a fixed
+  latency and names no write scoreboard (`FLO` of `UFLO`: Turing writes `UFLO` a fixed number of
+  cycles after it is issued, and its readers wait by their stall counts only) names a write
+  scoreboard, and the next instruction waits for it (since pull request #22). The check reads the
+  original's word and the result's alone, for every instruction that the map says became one on
+  ordinary registers, so it is independent of what the translators decide; the control
+  `late_rule_nowait` takes the wait away. A late writer of a borrowed register is `R3a`'s
+  (above, "Waits"), whatever made it.
 - An instruction that reads its operands some time after it is issued (a memory access, a
   conversion, arithmetic on doubles) and reads a register that the translation gave it says on a
   scoreboard when it has read, or when its result is there, and the very next instruction waits
@@ -439,7 +454,7 @@ control was written for: a fault often breaks more than one rule.)
 | `cut` | The lives of a uniform predicate are cut at every instruction: what one instruction writes, the next reads in what may be another predicate | default: 25 of 25 |
 | `masks` | The P2R and R2P of the program are taken to read and write no predicate (the predicates are a mask, a number: the tables do not say which) | default: 2 of 2 |
 | `nowait` | The instruction after one that reads late a register of the translation does not wait for it | default: 30 of 30 |
-| `late_rule_nowait` | A late writer (`MIO_FAST` or `MIO_SLOW`) translated from a non-late instruction under no scoreboard (`UFLO` -> `FLO`) does not wait for its write scoreboard after the instruction | default: 1 of 1 (checked-in cubins) |
+| `late_rule_nowait` | The instruction after a late writer (`MIO_FAST` or `MIO_SLOW`) that a rule makes of an instruction that writes at a fixed latency and names no write scoreboard (`FLO` of `UFLO`) does not wait for it (pull request #22) | default: 16 of 16, and the same at `VF_BORROW` 1, 3 and 8: the two `k_uflo` cubins and the 14 cubins of the held-out corpus where the pull request translates `UFLO` (2026-11-30) |
 | `close` | A wait comes one cycle after the instruction that names its scoreboard | default: 35 of 35 |
 | `returns` | A number that makes a return address is off by one instruction | default: 22 of 22 |
 | `waitless` | What an instruction waited for, the first instruction of what it became does not wait for (ULDC lost its wait that way until a review found it) | default: 35 of 35 |
@@ -498,7 +513,7 @@ control was written for: a fault often breaks more than one rule.)
 | `alive_home` | The home of each uniform register is the register after the one chosen | default: 2 of 2; `VF_BORROW=1`: 17 of 20 |
 | `no_borrow_wait` | Where the first instruction of what an instruction became waits for the six scoreboards, it waits for what the original waited for only | default: 9 of 9; `VF_BORROW=1`: 26 of 28 |
 | `no_late_borrow` | An instruction of the program that reads a borrowed register late does not say when it has read | default: 9 of 9; `VF_BORROW=1`: 20 of 20 |
-| `late_writer` | A late writer (`MIO_FAST` or `MIO_SLOW`) of the translation that writes a borrowed register does not say when it writes (2026-11-27) | default: 1 of 1; `VF_BORROW=1`: 8 of 8 (checked-in cubins) |
+| `late_writer` | A late writer (`MIO_FAST` or `MIO_SLOW`) of the translation that writes a borrowed register does not say when it writes (pull request #22). `R3a` objects first, or the check of `FLO` of `UFLO`, or where it is the `S2R` of a lane of a matrix sequence, the rule of that sequence | the sm_75 cubins of `tests/kernels`: default 2 of 2, `VF_BORROW=1`: 12 of 12; the two `k_uflo` cubins and the 16 of the held-out corpus whose translation the pull request changes: default 10 of 10, `VF_BORROW` 1, 3 and 8: 18 of 18 (2026-11-30) |
 | `written_pair` | The pair given at an instruction is one that the original instruction writes | default: 1 of 1; `VF_BORROW=1`: 9 of 10 |
 | `shared_home` | What the homes take is forgotten once they are chosen: a register given at an instruction may be the home of a uniform register that is alive there | default: 2 of 2; `VF_BORROW=1`: 6 of 6 |
 | `overlap_pool` | The same for the pairs only | default: 1 of 1; `VF_BORROW=1`: 5 of 5 |
