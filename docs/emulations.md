@@ -501,9 +501,11 @@ giving the value divided by 256. Adding `0x00800080` sets bit 14 iff all 7 magni
 (`0x7f`/`0xff` NaN, without overflowing into sign bit 15); multiplying by 256 (`0x5c005c00`)
 via `mul.rn.f16x2` recovers all finite values and subnormals while `lop3.b32` merges the bit-13
 NaN flag (`0x4000 -> 0x2000`, `0x5f80 | 0x2000 = 0x7f80`, or `0xdf80 | 0x2000 = 0xff80`)
-instead of multi-shift subtraction. When feeding UE8M0 block-scaled products (`kind::mxf8f6f4`),
-the `2^8` factor per `e4m3` operand is folded directly into UE8M0's exponent bias (`896 + 8` or
-`896 + 16`), omitting `mul.rn.f16x2` and setting bit 14 (`0x3f80 | 0x4000 = 0x7f80`) for NaN.
+instead of multi-shift subtraction. In a block-scaled product (`kind::mxf8f6f4`) whose two
+operands are `e4m3`, the halves stay divided by 256, without `mul.rn.f16x2` (NaN: bit 14 set,
+`0x3f80 | 0x4000 = 0x7f80`), and the `2^16` goes into the exponent bias of scale_A's UE8M0
+bytes (`896 + 16`). With one `e4m3` operand only, its halves are the exact values, as in a plain
+product (section 8 says why).
 
 | Form | Instructions | Exact |
 |---|---|---|
@@ -632,7 +634,7 @@ For each block:
    first shuffled to the split-octet `mma.m8n8k4.row.col` arrangement and then decoded in
    place to exact f16x2 halves via the `prmt`/`lop3` lookup (8 nibbles per `.b32` word,
    zero `HMUL2`). For E4M3 and E5M2 (`kind::mxf8f6f4`), bytes are decoded to halves as in
-   section 6 (with `e4m3`'s `2^8` scale absorbed into UE8M0's exponent bias).
+   section 6 (divided by 256 when both operands are `e4m3`, below).
 2. Each block is computed on Volta's `mma.m8n8k4` (section 2) into a zero-initialized f32
    accumulator. Both FP4 forms use the single-instruction `mma.m8n8k4.row.col` split-octet
    layout (8 Volta `mma.m8n8k4` instructions = 32 HMMA steps total for K=64, reducing across
@@ -643,11 +645,25 @@ For each block:
    (kept in split-octet layout across blocks for FP4). For NVFP4, UE4M3 scales are decoded
    to `value * 2^-8` in f32 (exact normal values) with `* 2^16` folded once onto `scale_A` per
    block, then combined and applied in f32 before widening to f64 (exact for the small
-   integer-of-quarters block sums); MXFP4 and MXF8F6F4 keep UE8M0 scales in f64 (with `+8`
-   per `e4m3` operand folded into UE8M0's exponent bias for MXF8F6F4).
+   integer-of-quarters block sums); MXFP4 and MXF8F6F4 keep UE8M0 scales in f64 (for
+   MXF8F6F4 with two `e4m3` operands, `+16` in the exponent bias of scale_A's bytes).
 4. The final f64 sum is converted to f32 (truncation toward zero for `scale_vec::4X`,
    round-to-nearest-even for `scale_vec::2X` and `1X`, `0x7fffffff` on NaN) and, for FP4,
    gathered back to Turing's `D` layout once at the end.
+
+**`e4m3` halves divided by 256.** With two `e4m3` operands, the block sums of the halves
+divided by 256 are those of the exact halves times `2^-16`, bit for bit: measured on a V100
+against the layer before pull request #12 (2026-11-30), no word differs in four sets of
+131,072 sums of 32 products (every encoding, finite, cancelling, the smallest and largest
+exponents), nor in any single product of the 65,536 pairs of bytes. With one `e4m3` operand
+only, it was not so: its halves divided by 256 (and `+8` in the bias) gave other words in 718
+of the 1,048,576 sums of the same sets with the two mixed pairs of types (1 or 2 units in the
+last place for most; 703 in the cancelling set). Each of the 718 is a sum with an `e4m3`
+subnormal byte times a nonzero byte in one of Volta's steps where that product is the largest
+by the exponents of its operands; divided by 256, such a byte is a subnormal half, whose
+exponent field reads `2^-14` where its value is `2^-15` to `2^-17`. No sum without such a byte
+changed (0 of 190,285). So the `e4m3` operand of a mixed product keeps its exact halves
+(`mul.rn.f16x2` by 256), and those products give the bits they gave before.
 
 ### Scale distribution
 

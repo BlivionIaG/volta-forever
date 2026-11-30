@@ -4222,17 +4222,33 @@ fn mxf8_block_scaled_defers_hmul2_and_keeps_eight_step_chain() {
         "unexpected partial-sum f32 re-association add:\n{e4_e4}"
     );
     assert_eq!(undeclared(&e4_e4), Vec::<String>::new());
+}
 
-    // e4m3 x e5m2: folds +8 (896 + 8 = 904) into scale_A and still uses 0 HMUL2 + 8-step chain.
-    let e4_e5 = lower(
-        "{\n\t.reg .b32 %d<4>, %a<4>, %b<2>, %c<4>, %sa, %sb;\n\tmma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.f32.e4m3.e5m2.f32.ue8m0 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0, %c1, %c2, %c3}, %sa, {0, 0}, %sb, {0, 0};\n\tret;\n}",
-    );
-    assert_eq!(count(&e4_e5, "mul.rn.f16x2 "), 0);
-    assert_eq!(count(&e4_e5, ", 904;"), 2);
-    assert_eq!(count(&e4_e5, "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32"), 8);
-    assert_eq!(count(&e4_e5, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 0);
-    assert_eq!(count(&e4_e5, "add.f32 "), 0);
-    assert_eq!(undeclared(&e4_e5), Vec::<String>::new());
+#[test]
+fn mxf8_block_scaled_with_one_e4m3_operand_takes_its_exact_halves() {
+    // With one E4M3 operand only, its halves are the exact values (one HMUL2 by 256 for each
+    // register's pair of halves, as in a plain FP8 product) and every UE8M0 byte takes the bias 896
+    // alone: divided by 256, the E4M3 subnormal bytes would be subnormal halves, and some sums of 32
+    // products changed on a V100 (the mixed sums of `fp8-bits`).
+    for (a_type, b_type) in [("e4m3", "e5m2"), ("e5m2", "e4m3")] {
+        let lowered = lower(&format!(
+            "{{\n\t.reg .b32 %d<4>, %a<4>, %b<2>, %c<4>, %sa, %sb;\n\tmma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.f32.{a_type}.{b_type}.f32.ue8m0 {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%c0, %c1, %c2, %c3}}, %sa, {{0, 0}}, %sb, {{0, 0}};\n\tret;\n}}"
+        ));
+        let multiplied = 2 * (4 * (a_type == "e4m3") as usize + 2 * (b_type == "e4m3") as usize);
+        assert_eq!(
+            count(&lowered, "mul.rn.f16x2 "),
+            multiplied,
+            "{a_type} {b_type}:\n{lowered}"
+        );
+        assert_eq!(count(&lowered, ", 0x5c005c00;"), multiplied, "{a_type} {b_type}");
+        assert_eq!(count(&lowered, ", 896;"), 4, "{a_type} {b_type}");
+        assert_eq!(count(&lowered, ", 904;"), 0, "{a_type} {b_type}");
+        assert_eq!(count(&lowered, ", 912;"), 0, "{a_type} {b_type}");
+        assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32"), 8);
+        assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 0);
+        assert_eq!(count(&lowered, "add.f32 "), 0);
+        assert_eq!(undeclared(&lowered), Vec::<String>::new(), "{a_type} {b_type}");
+    }
 }
 
 #[test]

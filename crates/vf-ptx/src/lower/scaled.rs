@@ -229,8 +229,13 @@ impl<'a> Body<'a> {
         let sb_col0_reg = self.shuffle(scale_b, Lane::InPair(thread_id_b));
         let sb_col1_reg = self.shuffle(scale_b, Lane::InPair(4 + thread_id_b));
 
-        // Absorb 2^8 per unscaled E4M3 operand into UE8M0's exponent bias (eliminating HMUL2).
-        let e4m3_exp_boost = 8 * u32::from(a_type == Fp8::E4m3) + 8 * u32::from(b_type == Fp8::E4m3);
+        // E4M3 times E4M3: the halves are the values divided by 256 (no `HMUL2`), and the 2^16 goes
+        // into scale_A's UE8M0 exponent (896 + 16). The sums are those of the exact halves, bit
+        // for bit (docs/emulations.md, section 8). With one E4M3 operand only, its halves are the
+        // exact values, as in a plain FP8 product: divided by 256, its subnormal bytes become
+        // subnormal halves, which Volta's tensor cores align otherwise, and some sums changed.
+        let fold = a_type == Fp8::E4m3 && b_type == Fp8::E4m3;
+        let e4m3_exp_boost = if fold { 16 } else { 0 };
         let scale_a_lower_f64 = self.scale_byte_f64_biased(&sa_lower_reg, byte_id_a, false, e4m3_exp_boost);
         let scale_a_upper_f64 = self.scale_byte_f64_biased(&sa_upper_reg, byte_id_a, false, e4m3_exp_boost);
         let scale_b_col0_f64 = self.scale_byte_f64(&sb_col0_reg, byte_id_b, false);
@@ -263,14 +268,14 @@ impl<'a> Body<'a> {
         let mut of_a = Vec::new();
         for rows in a.chunks(2) {
             let (upper, lower) = (
-                self.fp8_halves_scaled(a_type, rows[0], false),
-                self.fp8_halves_scaled(a_type, rows[1], false),
+                self.fp8_halves_scaled(a_type, rows[0], !fold),
+                self.fp8_halves_scaled(a_type, rows[1], !fold),
             );
             of_a.extend([upper[0].clone(), lower[0].clone(), upper[1].clone(), lower[1].clone()]);
         }
         let of_b: Vec<String> = b
             .iter()
-            .flat_map(|b_reg| self.fp8_halves_scaled(b_type, b_reg, false))
+            .flat_map(|b_reg| self.fp8_halves_scaled(b_type, b_reg, !fold))
             .collect();
         let (of_a_refs, of_b_refs): (Vec<&str>, Vec<&str>) = (
             of_a.iter().map(String::as_str).collect(),
