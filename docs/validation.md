@@ -196,7 +196,14 @@ are saved.
 **Waits.** The program may still be writing a register that the translation takes: the first
 write of a borrowed register waits for the scoreboards on which the program writes it late. An
 added instruction that writes a borrowed register late names a scoreboard, and what follows
-waits for it; one that reads a borrowed register late says when it has read.
+waits for it; one that reads a borrowed register late says when it has read. An instruction of
+the program that a rule makes into a late writer of a borrowed register (`S2R` of `S2UR`, `FLO`
+of `UFLO`) names a scoreboard too: the rule of validate.py that objects to one without a write
+scoreboard, `R3a`, looks at every `MIO_FAST` and `MIO_SLOW` instruction of the translation,
+whatever made it. The control `late_writer` takes that scoreboard away and is objected to in
+every cubin whose translation it changes: by `R3a`, by the check of a late writer made of an
+instruction that names no scoreboard (below) where it is the `FLO` of a `UFLO`, and where it is
+the `S2R` of a lane that a matrix sequence adds, by the rule of that sequence.
 
 **The frame.** A function that has no register for its uniform values keeps them in its thread's
 local memory. The attributes of the function are raised by the size of the frame; the stack
@@ -276,6 +283,14 @@ with the next instruction waiting, and the distances between the steps and after
   for.
 - A wait comes two cycles or more after the instruction that names its scoreboard (native code
   has no closer pair, and on a V100 a wait one cycle after does not wait).
+- A late writer (`MIO_FAST`, `MIO_SLOW`) that a rule makes of an instruction that writes at a fixed
+  latency and names no write scoreboard (`FLO` of `UFLO`: Turing writes `UFLO` a fixed number of
+  cycles after it is issued, and its readers wait by their stall counts only) names a write
+  scoreboard, and the next instruction waits for it (since pull request #22). The check reads the
+  original's word and the result's alone, for every instruction that the map says became one on
+  ordinary registers, so it is independent of what the translators decide; the control
+  `late_rule_nowait` takes the wait away. A late writer of a borrowed register is `R3a`'s
+  (above, "Waits"), whatever made it.
 - An instruction that reads its operands some time after it is issued (a memory access, a
   conversion, arithmetic on doubles) and reads a register that the translation gave it says on a
   scoreboard when it has read, or when its result is there, and the very next instruction waits
@@ -288,7 +303,8 @@ with the next instruction waiting, and the distances between the steps and after
   objected to in neither, which an objection of a check of the whole function to the translation
   as it is had hidden.) Here and wherever a rule asks the next instruction to wait (after a load from the
   frame or a store to it, after a register put away or brought back, after a late write to a
-  borrowed register), instructions that do nothing may stand between: the schedule puts some
+  borrowed register, and after a late writer translated by a rule from a fixed-latency
+  instruction under no scoreboard such as `UFLO` -> `FLO`), instructions that do nothing may stand between: the schedule puts some
   where it needs more time than a stall holds, a wait holds for everything after it, and an
   instruction that does nothing reads and writes no register.
 - The three bits above the wait mask name a batch (NVIDIA's tables `TABLES_opex_*`) or, with a
@@ -365,7 +381,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 127
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 129
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -429,7 +445,7 @@ many cubins the control changed the translation and in how many of those the val
 (`summary.tsv` of the run has the first objection to each, which is not always the one the
 control was written for: a fault often breaks more than one rule.)
 
-**The map, predicates, waits, matrix sequences (34)**
+**The map, predicates, waits, matrix sequences (35)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
@@ -438,6 +454,7 @@ control was written for: a fault often breaks more than one rule.)
 | `cut` | The lives of a uniform predicate are cut at every instruction: what one instruction writes, the next reads in what may be another predicate | default: 25 of 25 |
 | `masks` | The P2R and R2P of the program are taken to read and write no predicate (the predicates are a mask, a number: the tables do not say which) | default: 2 of 2 |
 | `nowait` | The instruction after one that reads late a register of the translation does not wait for it | default: 30 of 30 |
+| `late_rule_nowait` | The instruction after a late writer (`MIO_FAST` or `MIO_SLOW`) that a rule makes of an instruction that writes at a fixed latency and names no write scoreboard (`FLO` of `UFLO`) does not wait for it (pull request #22) | default: 16 of 16, and the same at `VF_BORROW` 1, 3 and 8: the two `k_uflo` cubins and the 14 cubins of the held-out corpus where the pull request translates `UFLO` (2026-11-30) |
 | `close` | A wait comes one cycle after the instruction that names its scoreboard | default: 35 of 35 |
 | `returns` | A number that makes a return address is off by one instruction | default: 22 of 22 |
 | `waitless` | What an instruction waited for, the first instruction of what it became does not wait for (ULDC lost its wait that way until a review found it) | default: 35 of 35 |
@@ -488,7 +505,7 @@ control was written for: a fault often breaks more than one rule.)
 | `unconverted` | The conversions of the first place that has some are left out: every sequence is as the design has it, and the plan is wrong (the checker of plans, qcheck.py, must object: nothing else looks at the states of the accumulators) | default: 5 of 5 |
 | `notalso` | A load whose result in Turing's layout something else reads does not give it (the same: only the checker of plans knows who reads what) | default: 5 of 5 |
 
-**Borrowed registers (9)**
+**Borrowed registers (10)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
@@ -496,6 +513,7 @@ control was written for: a fault often breaks more than one rule.)
 | `alive_home` | The home of each uniform register is the register after the one chosen | default: 2 of 2; `VF_BORROW=1`: 17 of 20 |
 | `no_borrow_wait` | Where the first instruction of what an instruction became waits for the six scoreboards, it waits for what the original waited for only | default: 9 of 9; `VF_BORROW=1`: 26 of 28 |
 | `no_late_borrow` | An instruction of the program that reads a borrowed register late does not say when it has read | default: 9 of 9; `VF_BORROW=1`: 20 of 20 |
+| `late_writer` | A late writer (`MIO_FAST` or `MIO_SLOW`) of the translation that writes a borrowed register does not say when it writes (pull request #22). `R3a` objects first, or the check of `FLO` of `UFLO`, or where it is the `S2R` of a lane of a matrix sequence, the rule of that sequence | the sm_75 cubins of `tests/kernels`: default 2 of 2, `VF_BORROW=1`: 12 of 12; the two `k_uflo` cubins and the 16 of the held-out corpus whose translation the pull request changes: default 10 of 10, `VF_BORROW` 1, 3 and 8: 18 of 18 (2026-11-30) |
 | `written_pair` | The pair given at an instruction is one that the original instruction writes | default: 1 of 1; `VF_BORROW=1`: 9 of 10 |
 | `shared_home` | What the homes take is forgotten once they are chosen: a register given at an instruction may be the home of a uniform register that is alive there | default: 2 of 2; `VF_BORROW=1`: 6 of 6 |
 | `overlap_pool` | The same for the pairs only | default: 1 of 1; `VF_BORROW=1`: 5 of 5 |
@@ -820,15 +838,15 @@ layer, and each kernel must give what the sm_70 build gives on the same inputs. 
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
 
-Thirteen source files, 70 kernels: all the same as their native builds. They cover uniform
+Fourteen source files, 74 kernels: all the same as their native builds. They cover uniform
 registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
 conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
-`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), and loads with a cache hint (`k_hints.cu`,
-also against what the CPU computes), one kind of rewriting each. (`k_fence.cu`, a comparison of
-doubles read by a branch behind a fence, is there for the validator and its controls, section 8;
-the suite does not run it.)
+`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), `UFLO` (`k_uflo.cu`), and loads with a
+cache hint (`k_hints.cu`, also against what the CPU computes), one kind of rewriting each.
+(`k_fence.cu`, a comparison of doubles read by a branch behind a fence, is there for the
+validator and its controls, section 8; the suite does not run it.)
 
-Three of the files run a second time from a cubin changed by hand into something that compilers
+Four of the files run a second time from a cubin changed by hand into something that compilers
 do not write, or write rarely, and that a translation must still get right:
 
 - the seven memory kernels with another, equivalent schedule
@@ -851,6 +869,11 @@ do not write, or write rarely, and that a translation must still get right:
   products do: the load keeps its batch when it loses its hint, by default and where it is made
   to say when it has read a borrowed register (`VF_BORROW=1`). ptxas makes no such load; cuBLASLt
   13's `turing_sgemm` and cuBLASLt 12.9's `volta_sgemm` have them in the same places.
+- `k_uflo_imm` with its two `UFLO`s (`.U32`, and `.SH` signed) reading an immediate, the value of
+  its argument, in place of the uniform register that holds it
+  (`tests/kernels/translate/make_uflo_imm.py`), by default and at `VF_BORROW=8`, also against what
+  the CPU computes: the rule `uflo__URuIUR_URuIR -> flo__RuIR_RIR` on a whole kernel. Compilers
+  fold `FLO` of a constant, and none of the 37 `UFLO`s of the rule sample has an immediate.
 
 ### Rewritten instructions against host models
 

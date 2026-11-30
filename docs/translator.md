@@ -173,6 +173,12 @@ each as nvdisasm reads it on both sides, are the unit test
 through the whole translator and runs on a V100, and a `UIMAD.X` and a
 `UIMAD.WIDE.X` put into test kernels go through the whole translator
 (`crates/vf-sass/src/translate/tests.rs`).
+Uniform find-leading-one instructions (`uflo__URURUR_URURUR` and `uflo__URuIUR_URuIR`,
+with register or 32-bit uniform immediate source) map to Volta `FLO` (`flo__RRR_RRR` and
+`flo__RuIR_RIR`, verified against nvdisasm in `crates/vf-sass/src/rule.rs`). Compilers fold
+`FLO` of a constant and write no `UFLO` of an immediate: `k_uflo.imm.sm75.cubin` has two, put
+into nvcc's code by `tests/kernels/translate/make_uflo_imm.py`, and runs on a V100 against its
+native build (`tests/gpu/run.sh`).
 
 An instruction with a uniform operand (a load at `[R4 + UR6 + 0x10]`, a
 comparison against UR2) is rewritten to the sm_70 form with an ordinary
@@ -897,6 +903,31 @@ no scoreboard, or by arithmetic on doubles, or by a matrix product, is never
 borrowed: nothing can be waited for, and the distance across a branch is not
 known. On PyTorch, 161 homes fewer of 12,109 (`reference/translate.py`,
 `unannounced`).
+
+A rule can also make a late writer of an instruction whose readers do not wait for it. Turing
+writes the result of `UFLO` (`UDP`) a fixed number of cycles after it is issued, and its readers
+come two to four cycles later with no wait; `FLO`, which it becomes, is `MIO_FAST` on Volta and is
+written when it arrives (every `FLO` of the native sm_70 test cubins names a scoreboard that its
+first reader waits for). So where a rule makes a late writer (`MIO_FAST`, `MIO_SLOW`) of an
+ordinary register from an instruction that is not one and names no write scoreboard, the result
+names the scoreboard ARRIVES (4) before a read scoreboard is chosen for it (`late`: the two stay
+apart), and the next instruction waits for it. A late writer that a rule makes of a borrowed
+register names that scoreboard too, so that what next writes the register can wait for it.
+Without the wait, the
+translated kernels of `tests/kernels/translate/k_uflo.cu` gave wrong results on a V100 with stalls
+of 10 and 15 cycles on the `FLO` (pull request #22's measurement). Both translators do this in
+the translation of a rule (`translate_rule` in `crates/vf-sass/src/translate/matrix.rs`,
+`reference/translate.py`).
+
+Of the 17 rules of `reference/rules-sm75.tsv` whose sm_70 instruction writes late, 14 come from
+an instruction that writes late too, whose register is never borrowed when it names no
+scoreboard: their translations are as they were. The other three are the two of `UFLO` and
+`s2ur_` -> `s2r_`, and an `S2UR` is concerned only where it names no write scoreboard: native
+code gives every one a scoreboard (the 3,114 of PyTorch's 475 sm_75 cubins and the 18,687 of the
+held-out corpus). On the code at hand, only the functions with `UFLO` are translated otherwise:
+differential runs of both corpora against the translator without the change, at the default and
+at `VF_BORROW` 1, 3 and 8, changed 110 functions, all with `UFLO`, from refused to translated or
+to refused for another form.
 
 
 ### Predicates written late

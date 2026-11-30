@@ -609,6 +609,23 @@ static void test_output_as(const char* kname, CUmodule rm, CUmodule tm, size_t b
     expected_output = NULL;
 }
 
+// PTX's `bfind` of `x`: the place of its highest bit that is set (signed: that differs from its
+// sign), or -1 where there is none; with `shiftamt`, 31 less that place.
+static int bfind(uint32_t x, int is_signed, int shiftamt) {
+    if (is_signed && (int32_t)x < 0) x = ~x;
+    if (!x) return -1;
+    int at = 31 - __builtin_clz(x);
+    return shiftamt ? 31 - at : at;
+}
+
+// What each kernel of k_uflo.cu writes: in each of the N threads, table[at] + ... + table[at + last]
+// and table[thread & 255].
+static void uflo_want(uint32_t* want, const int32_t* table, int at, int last) {
+    uint32_t sum = 0;
+    for (int i = 0; i <= last; i++) sum += (uint32_t)table[at + i];
+    for (int i = 0; i < N; i++) want[i] = sum + (uint32_t)table[i & 255];
+}
+
 int main(int argc, char** argv) {
     int dev = 0;
     const char *ref_path = NULL, *test_path = NULL;
@@ -972,6 +989,29 @@ int main(int argc, char** argv) {
         test_same_output("k_uimad_stride", rm, tm, N * 4, (void*[]){&da, &a, &b, &stride, &n}, 5);
         test_same_output("k_uimad_wide_hi", rm, tm, N * 4, (void*[]){&dw, &da, &a, &b, &d, &e, &rounds, &n}, 8);
         cuMemFree_v2(dw);
+    }
+
+    // k_uflo.cu: uniform find-leading-one (`UFLO` -> `FLO`); each result also against what the
+    // CPU computes. k_uflo_imm is given x = 0xf0001234, the immediate that make_uflo_imm.py puts
+    // into its UFLOs in k_uflo.imm.sm75.cubin.
+    {
+        static uint32_t want[N];
+        int n = N, hi, sh;
+        uint32_t mask = 0x13579bdfu, x = 0xf0001234u, sum = (uint32_t)GRID + mask;
+        int32_t seed = -73;
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        hi = sum ? __builtin_clz(sum) : 32;
+        uflo_want(want, ha, hi & 31, hi & 7);
+        test_output_as("k_uflo_u32", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        hi = bfind((uint32_t)(GRID * 3 + seed), 1, 0), sh = bfind((uint32_t)(GRID * 3 + seed), 1, 1);
+        uflo_want(want, ha, (hi & 15) + (sh & 15), hi & 7);
+        test_output_as("k_uflo_s32", rm, tm, N * 4, want, (void*[]){&da, &n, &seed}, 3);
+        sh = bfind((uint32_t)GRID * 5u ^ mask, 0, 1);
+        uflo_want(want, ha, sh & 31, sh & 7);
+        test_output_as("k_uflo_u32_sh", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        hi = bfind(x, 0, 0), sh = bfind(x, 1, 1);
+        uflo_want(want, ha, (hi & 15) + (sh & 15), hi & 7);
+        test_output_as("k_uflo_imm", rm, tm, N * 4, want, (void*[]){&da, &n, &x}, 3);
     }
 
     // k_switch.cu: jump tables (a table of code offsets in the constants, a branch through a register).

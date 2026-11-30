@@ -481,6 +481,7 @@ mc k_uniform 4
 mc k_params 3
 mc k_uniform_math 2
 mc k_uimad 2
+mc k_uflo 4
 mc k_switch 12
 mc k_memory 7
 mc k_convert 2
@@ -512,6 +513,19 @@ for borrow in "" 1; do
     log=$out/logs/translated-hints-batched$borrow.log
     VF_BORROW=$borrow LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_hints.sm70.cubin" "$G/translate/k_hints.batched.sm75.cubin" >"$log" 2>&1
     check "translated-hints-batched${borrow:+-borrow$borrow}" "SUMMARY: 8 PASS, 0 FAIL"
+done
+# The uniform find-leading-one kernels under level-3 register borrowing (VF_BORROW=8):
+# UFLO becomes FLO (MIO_FAST / LATE) and must announce its borrowed write scoreboard and wait.
+log=$out/logs/translated-uflo-borrow8.log
+VF_BORROW=8 LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$out/translate/k_uflo.sm70.cubin" "$out/translate/k_uflo.sm75.cubin" >"$log" 2>&1
+check translated-uflo-borrow8 "SUMMARY: 4 PASS, 0 FAIL" "4 kernels with emulated instructions were given to the program"
+# The immediate form of UFLO (uflo__URuIUR_URuIR), which compilers do not write: k_uflo_imm with the
+# value of its argument put into its two UFLOs (make_uflo_imm.py), against the native sm_70 build
+# and what the CPU computes, by default and with every uniform register in local memory.
+for borrow in "" 8; do
+    log=$out/logs/translated-uflo-imm$borrow.log
+    VF_BORROW=$borrow LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_uflo.sm70.cubin" "$G/translate/k_uflo.imm.sm75.cubin" >"$log" 2>&1
+    check "translated-uflo-imm${borrow:+-borrow$borrow}" "SUMMARY: 4 PASS, 0 FAIL"
 done
 
 

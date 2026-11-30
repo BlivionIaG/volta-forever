@@ -40,6 +40,29 @@
 - PTX, cubins and fat binaries given to the driver's linker in files (`cuLinkAddFile`, `cuLinkAddFile_v2`) went to the driver as they were, where the same bytes given in memory (`cuLinkAddData`) are adapted: on a V100, NVIDIA's driver refuses a file of PTX for sm_75 made by CUDA 13.5 (222, `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`) and one of relocatable sm_75 machine code (209, `CUDA_ERROR_NO_BINARY_FOR_GPU`), and links a fat binary of sm_75 machine code and PTX into an image without its kernels. The layer now reads such a file and gives the driver's `cuLinkAddData` what it makes of it, as of the same bytes in memory; its kernels that cannot run are refused at their lookup in the image that the link makes, with their line. The driver is given the file itself when nothing in it is adapted, when it cannot be read, and when the driver refuses what the layer made of it; a file of another type (a host object, a library of them) is not read, as such an input in memory is not (pull request #18, by midhatn). What is still not carried through a link, in memory or in a file, is in `LIMITS.md` ("Kernels refused"): a kernel whose code is a trap and nothing else, and a call into a function of another input that cannot run.
 - A function of sm_75 machine code with `UIMAD` of an immediate addend (`UIMAD UR4, UR4, UR5, 0x240`), or with a carry in (`UIMAD.X`, `UIMAD.WIDE.X`), was refused, and with it its kernel ("no translation for uimad__URURsI_URURI (UIMAD)": issue #8, of exllamav3's `exl3_moe_kernel`). These forms now become `IMAD`, `IMAD.X` and `IMAD.WIDE.X` on the ordinary registers that stand for their uniform ones (pull request #15, by midhatn). In the held-out corpus, at the default setting, 691 functions of 152 cubins are translated that were refused (cuBLASLt 293, cuSPARSE 112, cuFFT 101, cuSOLVER 73, NPP 61, cuBLAS 35, cuDNN 8, vLLM's compiled extension 6, cuRAND 2), and no function that was translated before is translated otherwise, in the 11,620 cubins of the corpora and of the tests at ten settings of the translator; 51 functions of 9 cubins that were refused for `UIMAD` are still refused, for the next form they hold that has no rule (38 `UPRMT`, 6 `UPOPC`, 4 of the class `lea_hi_noimm_sx32__RUR_RUR`, 2 `UFLO`) or for a call's return address (1). The kernels of issue #8 were not at hand: what they meet after `UIMAD` was not seen.
 - An `ERRBAR` of translated machine code could lose its drain. Its scheduling field of 0 is DRAIN in the descriptions of both instruction sets (nothing issues after it until what was issued before has drained), and every `ERRBAR` of NVIDIA's code has it (8,752 in the held-out corpus, 1,937 in PyTorch's sm_75 code, 3,766 in Triton's cubins, 7,399 in 1,331 cubins of its sm_70 code). Where the schedule needed cycles after an `ERRBAR` (before an instruction that the translation rewrote, or before a wait that needed two cycles from what named its scoreboard), it counted the drain as no cycle and replaced it by a stall of 1 to 8 cycles. Measured on the translations of the corpora: at the default, 177 `ERRBAR`s in 177 functions of 75 cubins of the held-out corpus (71 of cuDNN's precompiled engines, where cutlass's convolutions release their semaphore with `MEMBAR.ALL.GPU`, a move that the translation makes an ordinary one, `ERRBAR` and the store of the flag; cuSOLVER's `getrf_wo_pivot` in 2 cubins, cuSPARSELt 1, vLLM 1) and 3 in PyTorch 2.14's `c10d::cuda::detail::kernel_barrier` (after `MEMBAR.ALL.SYS`, before the store of the barrier's flag); with `VF_BORROW` 1, 3, 5 and 8, 175, 115, 170 and 143 in the held-out corpus and 3, 0, 3 and 1 in PyTorch's; none in Triton's cubins (default and `VF_BORROW=5`) and none in the sm_80 code (which has no `ERRBAR` that is translated). The references of 0.1.0, 0.1.2, 0.1.4, 0.1.5 and 0.1.6 translate `kernel_barrier` the same way: since 0.1.0. What an `ERRBAR` that does not drain does on a V100 was not measured, and no wrong result was ever observed. In both translators an instruction that drains now keeps its field: the cycles are instructions that do nothing after it, and the two cycles of a wait go on the instruction before it; nothing else of a translation changes (below, Tests).
+- A function of sm_75 machine code with `UFLO` (find-leading-one of a uniform register,
+  `uflo__URURUR_URURUR`, or of an immediate, `uflo__URuIUR_URuIR`) was refused, and with it its
+  kernel ("no translation for uflo__URURUR_URURUR (UFLO)"). These forms now become `FLO`
+  (`flo__RRR_RRR`, `flo__RuIR_RIR`) on the ordinary registers that stand for the uniform ones.
+  Turing writes the result of `UFLO` a fixed number of cycles after it is issued, and its readers
+  wait for it by their stall counts only; Volta writes that of `FLO` when it arrives (`MIO_FAST`).
+  So the `FLO` names a write scoreboard (4) and the next instruction waits for it: without the
+  wait, the translated kernels of `k_uflo.cu` gave 9,152 to 17,344 of 65,536 bytes wrong on a V100
+  with stalls of 10 and 15 cycles (the pull request's measurement). Both translators do the same
+  for any rule that makes such a late writer of an instruction that names no write scoreboard, or
+  makes a late writer of a borrowed register. Of the other rules, only `S2UR` -> `S2R` could be
+  concerned (the 14 others whose sm_70 instruction writes late come from one that does too), and
+  only for an `S2UR` that names no write scoreboard: native code has none (every one of the 3,114
+  `S2UR`s of PyTorch's 475 sm_75 cubins and of the 18,687 of the held-out corpus names one). On
+  real code only functions with `UFLO` change. Measured by differential runs against `main` on
+  those cubins (the 2,283 distinct ones of the held-out corpus), at the default and at `VF_BORROW`
+  1, 3 and 8: no function that was translated is translated otherwise; at the default, 102
+  functions of 14 cubins that were refused are translated (cuDNN 78, NPP 16, cuSPARSE 7, nvJPEG 1;
+  86 to 94 at the other settings), and 8 that were refused for `UFLO` are refused for the next
+  form they hold that has no rule (5 `UPOPC`, 2 `USHF`, 1 `SGXT`); each of the 110 functions that
+  changed at some setting holds `UFLO`. The two translators give the same bytes on the 16 cubins
+  that changed (at `VF_BORROW=8` on 15: on the other, of cuDNN, the Rust translator stops on an
+  index out of bounds, as on `main`) (pull request #22, by midhatn).
 
 ### Changed
 
@@ -91,6 +114,25 @@
   the words that the layer before pull request #12 gave on a V100 (`tests/kernels/blackwell/
   k_mxf8_sums.cu`). Seven of those sets fail when the `e4m3` operand of a product of mixed types
   is decoded to its values divided by 256.
+- `tests/kernels/translate/k_uflo.cu`: `UFLO.U32`, signed `UFLO` and `UFLO.SH`, translated and run
+  against the native sm_70 build by default (`translated-k_uflo`) and at `VF_BORROW=8`
+  (`translated-uflo-borrow8`); unit tests translate it at three levels of borrowing and check the
+  scoreboards of each `FLO`, and translate words of the immediate form and of `URZ` put into it,
+  checked against nvdisasm (pull request #22, by midhatn).
+- Validator: a late writer that a rule makes of an instruction that writes at a fixed latency and
+  names no write scoreboard names one, and the next instruction waits for it (pull request #22, by
+  midhatn). Two controls come with it: `late_rule_nowait` takes that wait away, and `late_writer`
+  the write scoreboard of a late writer of the translation into a borrowed register, which the
+  rule `R3a` of borrowed registers objects to. Each is objected to in every cubin whose
+  translation it changes (`docs/validation.md`, section 3).
+- `tests/kernels/translate/make_uflo_imm.py` makes `k_uflo.imm.sm75.cubin` from nvcc's build of
+  `k_uflo.cu` (the command is in its docstring), byte for byte: the two `UFLO`s of `k_uflo_imm`
+  (`.U32`, and `.SH` signed) read an immediate, the value of the kernel's argument, in place of the
+  uniform register that holds it. Compilers fold `FLO` of a constant and do not write that form
+  (`uflo__URuIUR_URuIR`), and the rule sample has none. A unit test translates the file at five
+  levels of borrowing; `tests/gpu/run.sh` (`translated-uflo-imm`, by default and at `VF_BORROW=8`:
+  241 cases) runs it against the native sm_70 build and what the CPU computes, as the kernels of
+  `k_uflo.cu` that the compiler makes now are too.
 
 ## 0.1.6 (2026-11-25)
 
