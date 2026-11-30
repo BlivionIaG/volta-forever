@@ -21,6 +21,8 @@ const CUDA_SUCCESS: CUresult = 0;
 const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 /// What NVIDIA's driver answers for a kernel name that the code it has does not have.
 const CUDA_ERROR_NOT_FOUND: CUresult = 500;
+/// What NVIDIA's driver answers once it has shut down.
+const CUDA_ERROR_DEINITIALIZED: CUresult = 4;
 /// What NVIDIA's driver answers for the module of an image that has no code for the GPU
 /// (`no_whole_module`).
 const CUDA_ERROR_NO_BINARY_FOR_GPU: CUresult = 209;
@@ -509,9 +511,10 @@ static GPUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The GPUs of this process, of every device that the driver lists (those that
 /// `CUDA_VISIBLE_DEVICES` leaves, in any order), not of the contexts made so far: a process that
 /// makes a context on its later card first is `Mixed` from its first load. Asked of the driver at
-/// the first question after it answers (after `cuInit`), and kept: the devices of a process do not
-/// change once the driver is initialized. Until the driver answers for every device, `Adapted`, not
-/// kept.
+/// the first question once it is initialized (before `cuInit` it answers that it is not, and is
+/// asked again at the next question), and kept: the devices of a process do not change once the
+/// driver is initialized, and a process asks the driver no more of them. An answer that cannot be
+/// had otherwise (an error of the driver) is kept as `Adapted`, what the layer did before it asked.
 pub(crate) fn gpus() -> Gpus {
     match GPUS.load(Relaxed) {
         1 => return Gpus::Adapted,
@@ -523,8 +526,11 @@ pub(crate) fn gpus() -> Gpus {
     let get = real!(cuDeviceGet: unsafe extern "C" fn(*mut c_int, c_int) -> CUresult);
     let capability = real!(cuDeviceComputeCapability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult);
     let mut devices = 0;
-    if unsafe { count(&mut devices) } != CUDA_SUCCESS || devices <= 0 {
-        return Gpus::Adapted;
+    match unsafe { count(&mut devices) } {
+        CUDA_SUCCESS if devices > 0 => {}
+        // (Asked again once the driver is initialized.)
+        crate::CUDA_ERROR_NOT_INITIALIZED | CUDA_ERROR_DEINITIALIZED => return Gpus::Adapted,
+        _ => return kept_census(Gpus::Adapted),
     }
     let device_sm = config().policy.device_sm;
     let mut others = Vec::new();
@@ -533,19 +539,19 @@ pub(crate) fn gpus() -> Gpus {
         if unsafe { get(&mut device, ordinal) } != CUDA_SUCCESS
             || unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS
         {
-            return Gpus::Adapted;
+            return kept_census(Gpus::Adapted);
         }
         let sm = (major * 10 + minor) as u32;
         if sm != device_sm {
             others.push(format!("{ordinal} (sm_{sm})"));
         }
     }
-    let (answer, kept) = match others.len() {
-        0 => (Gpus::Adapted, 1),
-        n if n == devices as usize => (Gpus::NoneAdapted, 2),
-        _ => (Gpus::Mixed, 3),
+    let answer = match others.len() {
+        0 => Gpus::Adapted,
+        n if n == devices as usize => Gpus::NoneAdapted,
+        _ => Gpus::Mixed,
     };
-    if GPUS.swap(kept, Relaxed) == 0 {
+    if GPUS.swap(census_code(answer), Relaxed) == 0 {
         match answer {
             Gpus::Adapted => {}
             Gpus::NoneAdapted => log::info(format_args!(
@@ -565,6 +571,21 @@ pub(crate) fn gpus() -> Gpus {
     answer
 }
 
+/// What `GPUS` keeps for `answer`.
+fn census_code(answer: Gpus) -> u8 {
+    match answer {
+        Gpus::Adapted => 1,
+        Gpus::NoneAdapted => 2,
+        Gpus::Mixed => 3,
+    }
+}
+
+/// `answer`, kept as the answer of `gpus` (the first kept stays).
+fn kept_census(answer: Gpus) -> Gpus {
+    let _ = GPUS.compare_exchange(0, census_code(answer), Relaxed, Relaxed);
+    answer
+}
+
 /// Whether the lookup of kernel `name` in `handle`, refused for the GPU this library adapts code
 /// for, is refused here: always, but for a library (not deferred) of a process with a later card,
 /// looked up in a context on a card that takes the program's own code of it, which such a library
@@ -573,7 +594,9 @@ pub(crate) fn gpus() -> Gpus {
 /// same (`guard`). (The kernel that `cuLibraryGetKernel` gives is for every context: the program
 /// asks for it again in a context on the V100, and is refused there.)
 fn refused_here(handle: usize, name: &str, library: bool) -> bool {
+    // (Of a library with a refused kernel only: a lookup asks the driver nothing more than before.)
     if library
+        && kernels::has_refused(handle)
         && gpus() == Gpus::Mixed
         && !lazy::is_lazy(handle)
         && let Some(sm) = current_device().and_then(device_sm)

@@ -26,6 +26,9 @@ cannot run, also in a process that saw only the 3090. What must hold:
                  card refused at its launch on the Turing card
   v100-only      (control) a process with V100s only: the translation alone, as before; PTX deferred
                  under VF_LAZY=1, as before
+  asked-once     the driver is asked once which GPUs the process has, at the first load, whether
+                 it answers (a V100 and an sm_86 card) or not (cuDeviceGetCount fails, 801): not at
+                 each load or lookup
   cache          two processes and more sharing the layer's cache, in both orders, VF_LAZY=0 and 1: a
                  later-only process after a V100-only one takes nothing adapted; the V100's entry of
                  the mixed process's fat binary is the V100-only process's translation, byte for byte
@@ -99,7 +102,7 @@ class Process:
             table[i] = arch
         assert self.api.cuInit(0) == 0
         self.contexts = []
-        for device in range(len(archs)):
+        for device in range(max(len(archs), 1)):
             context = c.c_void_p()
             assert self.api.cuCtxCreate_v2(c.byref(context), 0, device) == 0
             self.contexts.append(context)
@@ -220,6 +223,8 @@ CASES = {
     "text-mixed": ([70, 86], text),
     "text-later-only": ([86], lambda p: later_only(p)),
     "v100-only": ([70, 70], v100_only),
+    "asked-once": ([70, 86], lambda p: asked_once(p)),
+    "asked-once-no-answer": ([], lambda p: asked_once(p)),
 }
 
 
@@ -238,6 +243,23 @@ def mixed_between(p):
     assert p.launch(kernel, 2) == (INVALID_PTX, 0), "launched on the Turing card"
     assert p.launch(kernel, 0) == (INVALID_PTX, 0), "launched on the V100"
     assert p.launch(kernel, 1) == (0, 1), "not launched on the sm_86 card"
+
+
+def asked_once(p):
+    """The driver is asked once in the process which GPUs it has, whether it answers or not: not at
+    each load or lookup (until the fix of issue #27 was finished, a driver that did not answer was
+    asked again at each, some 25,000 calls more in tests/proxy/driver_calls.py)."""
+    counted = lambda: c.c_uint.in_dll(p.driver, "counted").value  # noqa: E731
+    library, _ = p.library(CUBIN, 0)
+    first = counted()  # (the census, and the question about multicast at the first adaptation)
+    assert 1 <= first <= 2, f"cuDeviceGetCount called {first} times at the first load"
+    for under in (0, None, 0):
+        library, _ = p.library(CUBIN, under)
+        for _ in range(3):
+            p.kernel(library, REFUSED, 0)
+            p.kernel(library, TRANSLATED, 0)
+        p.library(TEXT, under)
+    assert counted() == first, f"cuDeviceGetCount called {counted() - first} times more after the first load"
 
 
 def mixed_reordered(p):

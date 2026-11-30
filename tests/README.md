@@ -734,7 +734,9 @@ an sm_90 card, which runs neither code, are refused it at its lookup, and the Tu
 launch of the handle given on the sm_86 card. The V100's entries are, byte for byte, what a process
 of V100s only is given, without the layer's cache and with one shared by three processes in both
 orders (V100s only, later cards only, both), under `VF_LAZY=0` and `1`, a later-only process after a
-V100-only one taking nothing adapted. A process of V100s only (the control) is given the translation
+V100-only one taking nothing adapted. The driver is asked which GPUs the process has at the first
+load only, not again at the loads and lookups after it, whether it answers (a V100 and an sm_86
+card) or not (`cuDeviceGetCount` failing with 801). A process of V100s only (the control) is given the translation
 alone and its PTX deferred, as before. Every case but the control fails without the change of issue
 #27. It needs a C compiler.
 

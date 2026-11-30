@@ -114,7 +114,8 @@ context is on. A library (`cuLibraryLoadData`, `cuLibraryLoadFromFile`) is loade
 driver for every GPU of the process, whatever context is current at the load, so what the
 proxy does with it depends on the GPUs of the process (`hooks::gpus`): asked of the driver
 once, after `cuInit`, for every device that it lists (not for the contexts made so far), and
-kept once it answers for each.
+kept: an error of the driver (but the one before `cuInit`) is kept as V100s only, what the
+proxy did before it asked, so that a process asks the driver this once.
 
 - **No V100** (a process that `CUDA_VISIBLE_DEVICES` leaves with a later card only): nothing
   is adapted, before the cache is consulted; without a context, a load is answered as one in a

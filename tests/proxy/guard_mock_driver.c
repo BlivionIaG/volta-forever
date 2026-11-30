@@ -40,7 +40,8 @@
 // architectures of `device_arch` (75 for 7.5), and a fat binary's machine code is what the driver takes
 // of it on those devices (an entry of the device's major architecture and of the same or a lower
 // minor one): for a module, on the device of its context; for a library, which the driver loads for
-// every device, on any. Unset (0), cuDeviceGetCount fails, device 1 is of 9.0 and the others of 7.0,
+// every device, on any. Unset (0), cuDeviceGetCount fails (801, as the layer answers for a function
+// the driver does not have; `counted` counts its calls), device 1 is of 9.0 and the others of 7.0,
 // and the code for sm_70 is taken, as before. `library_image` and `library_size` are the image that
 // the last library was loaded from, as the driver was given it.
 #define _GNU_SOURCE
@@ -53,6 +54,7 @@ enum { INVALID_VALUE = 1, INVALID_HANDLE = 400, NOT_FOUND = 500 };
 
 unsigned launched, nodes, asked, identified, loads, unloads;
 int device_count, device_arch[8];
+unsigned counted; // the calls of cuDeviceGetCount
 const void *library_image;
 size_t library_size;
 uintptr_t next_handle, next_function;
@@ -238,7 +240,8 @@ CUresult cuInit(unsigned flags) { (void)flags; return 0; }
 CUresult cuDriverGetVersion(int *version) { *version = 13000; return 0; }
 CUresult cuDeviceGet(int *device, int ordinal) { *device = ordinal; return 0; }
 CUresult cuDeviceGetCount(int *count) {
-    if (!device_count) return 3; // (as before this function was here: no answer)
+    ++counted;
+    if (!device_count) return 801; // (as the layer answers for a function the driver does not have)
     *count = device_count;
     return 0;
 }
