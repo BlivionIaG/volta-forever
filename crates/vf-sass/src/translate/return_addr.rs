@@ -17,6 +17,15 @@ type ReturnAddresses = (Vec<(u32, Vec<u64>)>, Vec<(u64, u64)>);
 
 pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncData) -> Result<ReturnAddresses, Refused> {
     let src = &fd.src;
+    let mut is_target = vec![false; src.len()];
+    for &t in targets {
+        if t.is_multiple_of(16) {
+            let idx = (t / 16) as usize;
+            if idx < is_target.len() {
+                is_target[idx] = true;
+            }
+        }
+    }
     let mut relocate: Vec<(u32, Vec<u64>)> = Vec::new();
     let mut lepc_pairs: Vec<(u64, u64)> = Vec::new();
     // Build MOV immediate index: immediate value -> list of item indices
@@ -29,46 +38,32 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
 
     // A LEPC immediately before a direct call is that call's return address: both instructions
     // move with the code, so the address the LEPC reads stays the instruction after the call.
-    let mut link_lepc: HashSet<usize> = HashSet::new();
-    for k in 1..items.len() {
-        let d = items[k].d.as_ref().unwrap();
-        if !d.name.starts_with("call_rel") || targets.contains(&(16 * items[k].origin as u64)) {
-            continue;
-        }
-        let p = items[k - 1].d.as_ref().unwrap();
-        if p.mnemonic == "LEPC" {
-            link_lepc.insert(k - 1);
-        }
-    }
+    // (The direct calls with a LEPC immediately before them, by item: none in most functions.)
+    let linked: Vec<usize> = (1..items.len())
+        .filter(|&k| {
+            items[k].d.as_ref().unwrap().name.starts_with("call_rel")
+                && !is_target.get(items[k].origin).copied().unwrap_or(false)
+                && items[k - 1].d.as_ref().unwrap().mnemonic == "LEPC"
+        })
+        .collect();
 
     // The callee of a direct call is the judge of whether an adjacent LEPC is its return
     // address: the ways of the source say what it returns through. The flow is built only when
-    // there is such a pair to judge.
-    let flow = if link_lepc.is_empty() {
-        None
-    } else {
-        Some(crate::pairing::Flow::new(src, &fd.tables, &super::context::entries(fd)))
-    };
-    let mut accepted_lepc: HashSet<usize> = HashSet::new();
-    let mut accepted_call: HashSet<usize> = HashSet::new();
-    if let Some(flow) = &flow {
-        for k in 1..items.len() {
-            if !link_lepc.contains(&(k - 1)) {
-                continue;
-            }
+    // there is such a pair to judge, and only its ways (`known`, `succ`) are read.
+    // `paired` holds the calls whose LEPC is their return address, in ascending order.
+    let mut paired: Vec<usize> = Vec::new();
+    if !linked.is_empty() {
+        let flow = crate::pairing::Flow::new_with_facts(src, &fd.tables, &super::context::entries(fd), false);
+        for &k in &linked {
             let d = items[k].d.as_ref().unwrap();
-            if !d.name.starts_with("call_rel") {
-                continue;
-            }
             let lepc = items[k - 1].d.as_ref().unwrap();
             let pair = flow.known
                 && lepc_premise(lepc, d)
                 && items[k].target.is_some_and(|target| {
-                    callee_returns_through_lepc(src, flow, (target / 16) as usize, lepc.op_or(OP_RD, 255))
+                    callee_returns_through_lepc(src, &flow, (target / 16) as usize, lepc.op_or(OP_RD, 255))
                 });
             if pair {
-                accepted_lepc.insert(k - 1);
-                accepted_call.insert(k);
+                paired.push(k);
             }
         }
     }
@@ -97,7 +92,7 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
             let straight = define.is_some_and(|define| {
                 !(define + 1..k).any(|j| {
                     let between = items[j].d.as_ref().unwrap();
-                    (items[j].first && targets.contains(&(16 * items[j].origin as u64)))
+                    (items[j].first && is_target.get(items[j].origin).copied().unwrap_or(false))
                         || (between.kind == Kind::BRU && !matches!(between.mnemonic, "BSSY" | "BMOV"))
                 })
             });
@@ -126,11 +121,10 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
             // one (it may be data). Otherwise the call is an ordinary one: exactly one MOV of
             // the return address before it, reaching it in a straight line, is fixed up, as
             // without a LEPC; none or several are refused.
-            let pair = accepted_call.contains(&k);
-            if pair {
+            if paired.binary_search(&k).is_ok() {
                 lepc_pairs.push((16 * items[k - 1].origin as u64, 16 * origin as u64));
             } else {
-                let found: Vec<usize> = movs.get(&back).cloned().unwrap_or_default();
+                let found: &[usize] = movs.get(&back).map_or(&[], Vec::as_slice);
                 if found.len() != 1 || found[0] > k {
                     return Err(Refused(format!(
                         "the return address of the call at 0x{:x} is not given by exactly one MOV",
@@ -142,7 +136,7 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
                 for between in &items[j + 1..k] {
                     let bd = between.d.as_ref().unwrap();
                     if bd.writes.iter().any(|&(l, r)| l == LETTER_R && r == register)
-                        || (between.first && targets.contains(&(16 * between.origin as u64)))
+                        || (between.first && is_target.get(between.origin).copied().unwrap_or(false))
                         || bd.kind == Kind::BRU
                     {
                         return Err(Refused(format!(
@@ -224,7 +218,8 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
                     }
                 };
                 // Check no branch target between define and call
-                if (define + 1..=k).any(|j| items[j].first && targets.contains(&(16 * items[j].origin as u64))) {
+                if (define + 1..=k).any(|j| items[j].first && is_target.get(items[j].origin).copied().unwrap_or(false))
+                {
                     return Err(Refused(format!(
                         "the call at 0x{:x}: a term of its return address is not a MOV before it",
                         16 * origin
@@ -232,7 +227,7 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
                 }
                 values.insert(negated, define);
             }
-            if (lepc + 1..=k).any(|j| items[j].first && targets.contains(&(16 * items[j].origin as u64))) {
+            if (lepc + 1..=k).any(|j| items[j].first && is_target.get(items[j].origin).copied().unwrap_or(false)) {
                 return Err(Refused(format!(
                     "the call at 0x{:x}: a branch arrives between LEPC and the call",
                     16 * origin
@@ -254,7 +249,7 @@ pub(super) fn return_addresses(items: &mut [Item], targets: &[u64], fd: &FuncDat
         } else if d_mnemonic == "LEPC" {
             let has_call = (k + 1..std::cmp::min(items.len(), k + 16))
                 .any(|j| items[j].d.as_ref().unwrap().name.starts_with("call_abs"))
-                || accepted_lepc.contains(&k);
+                || paired.binary_search(&(k + 1)).is_ok();
             if !has_call {
                 return Err(Refused(format!("LEPC at 0x{:x} without a call after it", 16 * origin)));
             }
