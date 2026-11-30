@@ -35,6 +35,14 @@
 // of the handle `unload_fails_for` fails with 201 and unloads nothing. `context_of_object` gives
 // the context that a live module was loaded in, `live_objects` the number of live modules and
 // libraries. A link (cuLinkCreate_v2 ... cuLinkComplete) gives the image `linked`.
+//
+// For mixed_gpus.py: with `device_count` set, the driver lists that many devices, of the
+// architectures of `device_arch` (75 for 7.5), and a fat binary's machine code is what the driver takes
+// of it on those devices (an entry of the device's major architecture and of the same or a lower
+// minor one): for a module, on the device of its context; for a library, which the driver loads for
+// every device, on any. Unset (0), cuDeviceGetCount fails, device 1 is of 9.0 and the others of 7.0,
+// and the code for sm_70 is taken, as before. `library_image` and `library_size` are the image that
+// the last library was loaded from, as the driver was given it.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -44,6 +52,9 @@ typedef int CUresult;
 enum { INVALID_VALUE = 1, INVALID_HANDLE = 400, NOT_FOUND = 500 };
 
 unsigned launched, nodes, asked, identified, loads, unloads;
+int device_count, device_arch[8];
+const void *library_image;
+size_t library_size;
 uintptr_t next_handle, next_function;
 void (*before_load)(void);
 uintptr_t unload_fails_for;
@@ -73,7 +84,6 @@ static struct {
 static int handle_count;
 static uintptr_t counter = 0x1000, function_counter = 0x100000;
 
-static _Thread_local uintptr_t current;
 static uintptr_t context_counter = 0x9000;
 
 static int find_object(void *handle) {
@@ -90,12 +100,18 @@ static size_t extent(const char *image) {
     if (!image) return 0;
     memcpy(&magic, image, 4);
     if (magic == 0x464c457fu) {
-        // A cubin: as far as its section headers reach.
-        unsigned short entry, count;
+        // A cubin: as far as its section headers, or its program headers, reach.
+        unsigned short entry, count, program_entry, programs;
+        unsigned long long program_size;
+        memcpy(&program_size, image + 0x20, 8);
         memcpy(&size, image + 0x28, 8);
+        memcpy(&program_entry, image + 0x36, 2);
+        memcpy(&programs, image + 0x38, 2);
         memcpy(&entry, image + 0x3a, 2);
         memcpy(&count, image + 0x3c, 2);
-        return size + (size_t)entry * count;
+        size += (size_t)entry * count;
+        program_size += (size_t)program_entry * programs;
+        return size > program_size ? size : program_size;
     }
     if (magic != 0xBA55ED50u) return strlen(image);
     memcpy(&size, image + 8, 8);
@@ -103,6 +119,28 @@ static size_t extent(const char *image) {
 }
 
 static int name_index(int owner, const char *name);
+static int devices[64];
+static _Thread_local uintptr_t current;
+
+// Whether the driver takes machine code for `arch` of a fat binary loaded as `kind`.
+static int takes(int kind, unsigned arch) {
+    if (!device_count) return arch == 70;
+    for (int d = 0; d < device_count && d < 8; ++d) {
+        if (kind != LIBRARY && (!current || devices[current % 64] != d)) continue;
+        if (arch / 10 == (unsigned)device_arch[d] / 10 && arch <= (unsigned)device_arch[d]) return 1;
+    }
+    return 0;
+}
+
+// The kernels of the sections of code of the cubin at `code`, by their names in the table of names.
+static void add_sections(int i, const char *code, const char *code_end) {
+    for (const char *p = code; p && (p = memmem(p, code_end - p, "\0.text.", 7)) && objects[i].count < NAMES;) {
+        p += 7;
+        int n = (int)strnlen(p, code_end - p);
+        if (n > 0 && n < 32 && name_index(i, p) < 0) memcpy(objects[i].names[objects[i].count++], p, n + 1);
+    }
+}
+
 static int new_object(int kind, const char *text) {
     int i = object_count++;
     uintptr_t handle = next_handle ? next_handle : counter++;
@@ -120,28 +158,22 @@ static int new_object(int kind, const char *text) {
         memcpy(objects[i].names[objects[i].count], p, n);
         objects[i].names[objects[i].count++][n] = 0;
     }
-    // (Machine code: the kernels of its sections of code, by their names in the table of names.
-    // Of a fat binary, the code for sm_70, as the driver takes it on a V100, and no other.)
-    const char *code = 0, *code_end = 0;
+    // (Machine code: the kernels of its sections of code. Of a fat binary, the code that the driver
+    // takes (`takes`): on a V100, the code for sm_70, and no other.)
     unsigned magic = 0;
     if (text && end - text >= 64) memcpy(&magic, text, 4);
-    if (magic == 0x464c457fu) code = text, code_end = end;
+    if (magic == 0x464c457fu) add_sections(i, text, end);
     for (const char *entry = text + 16; magic == 0xBA55ED50u && entry + 64 <= end;) {
-        unsigned short kind;
+        unsigned short entry_kind;
         unsigned header, arch;
         unsigned long long stored;
-        memcpy(&kind, entry, 2);
+        memcpy(&entry_kind, entry, 2);
         memcpy(&header, entry + 4, 4);
         memcpy(&stored, entry + 8, 8);
         memcpy(&arch, entry + 0x1c, 4);
         if (header < 64 || entry + header + stored > end) break;
-        if (kind == 2 && arch == 70) code = entry + header, code_end = code + stored;
+        if (entry_kind == 2 && takes(kind, arch)) add_sections(i, entry + header, entry + header + stored);
         entry += header + stored;
-    }
-    for (const char *p = code; p && (p = memmem(p, code_end - p, "\0.text.", 7)) && objects[i].count < NAMES;) {
-        p += 7;
-        int n = (int)strnlen(p, code_end - p);
-        if (n > 0 && n < 32 && name_index(i, p) < 0) memcpy(objects[i].names[objects[i].count++], p, n + 1);
     }
     for (const char *p = text; p && (p = memmem(p, end - p, ".target sm_", 11)) && objects[i].target_count < NAMES;) {
         p += 11;
@@ -205,14 +237,24 @@ static int context_module(int library) {
 CUresult cuInit(unsigned flags) { (void)flags; return 0; }
 CUresult cuDriverGetVersion(int *version) { *version = 13000; return 0; }
 CUresult cuDeviceGet(int *device, int ordinal) { *device = ordinal; return 0; }
+CUresult cuDeviceGetCount(int *count) {
+    if (!device_count) return 3; // (as before this function was here: no answer)
+    *count = device_count;
+    return 0;
+}
 // Device 0 is the V100; device 1 a later GPU, whose contexts the layer gives the program's code as it
-// is.
+// is (with `device_count`: the architectures of `device_arch`).
 CUresult cuDeviceComputeCapability(int *major, int *minor, int device) {
+    if (device_count) {
+        if (device < 0 || device >= device_count || device >= 8) return 101;
+        *major = device_arch[device] / 10;
+        *minor = device_arch[device] % 10;
+        return 0;
+    }
     *major = device == 1 ? 9 : 7;
     *minor = 0;
     return 0;
 }
-static int devices[64];
 CUresult cuCtxCreate_v2(void **context, unsigned flags, int device) {
     (void)flags;
     devices[context_counter % 64] = device;
@@ -304,6 +346,8 @@ CUresult cuLibraryLoadData(void **library, const void *image, int *jo, void **jv
     }
     loading();
     ++loads;
+    library_image = image;
+    library_size = extent(image);
     *library = (void *)objects[new_object(LIBRARY, image)].handle;
     return 0;
 }

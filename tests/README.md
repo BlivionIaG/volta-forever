@@ -155,6 +155,12 @@ Where the GPU scripts write:
   `cuMemcpyPeerAsync` pipeline against native sm_70, retargeted sm_75 PTX and translated sm_75
   cubins under `LAZY` and `EAGER` loading, comparing every case with the host's exact values
   (skips when fewer than two GPUs are visible).
+- `mixed-gpus.py` (`vf python3 tests/gpu/mixed-gpus.py`, for a machine with a V100 beside a later
+  GPU; on V100s alone it checks what they get): one library of a bare cubin for sm_80, loaded under
+  each GPU's primary context and with none, its kernels taken and launched on every GPU of the
+  process: the division that the layer translates gives the host's quotients on each; the kernel
+  that it does not translate is refused on a V100 and gives the host's sum on a card of major 8
+  (issue #27).
 - `forward.sh`: for each of ten libraries, a program built against CUDA 13.5 calls a few
   functions through the forwarding library and gets the host's result, five of them again under
   `CUDA_MODULE_LOADING=EAGER` (cuBLAS is exercised by `run.sh`, under both loading modes).
@@ -471,7 +477,7 @@ through the stand-in.
 | `marker.sh` | The functions by which a program can tell that the layer is there (`volta_forever_abi`, `volta_forever_version`): found by `dlsym` in the layer's `libcuda.so.1`, with the interface number 1 and the workspace's version; and that the library names no path of the crates as the build host keeps them (`/.cargo/registry/`, `CARGO_HOME`'s when it is set) | seconds | the proxy built, gcc |
 | `lifecycle.sh` | What the layer keeps over the life of a process, and what it does at its end: a child made by `fork()` while another thread of the parent waits in a write of the log ends when it calls `exit()`; what the layer keeps of the modules of a context (adapted images, kernels, originals kept for a second translation, second translations) is dropped when the context is destroyed, released for the last time or reset, by both names of each call, and not otherwise (a release that is not the last, another context, a library, a module that another thread loads once the driver destroyed the context, in a context made at its address or with the handle of one of its modules, and a retain of the primary context by another thread meanwhile); while a library restored from the cache is adapted for a kernel whose code the cache does not have, a kernel of another library is given at once, the same kernel asked for by another thread is the same, and another kernel of the library asked for meanwhile is given from the same adaptation; a write to the cache that fails leaves no temporary file, and the first use of the cache removes one left an hour before; a file whose name is not UTF-8 is adapted as any other. Each case in a process of its own | seconds | the proxy built, gcc, `tests/kernels/k_fit_test.135.sm75.cubin` |
 
-Twenty-one more host regressions exercise the built libraries directly:
+Twenty-two more host regressions exercise the built libraries directly:
 
 ```sh
 python3 tests/proxy/library_entries.py dist/lib/libcuda.so.1
@@ -496,6 +502,7 @@ python3 tests/proxy/ptx_version.py dist/lib/libcuda.so.1
 python3 tests/proxy/parallel_threads.py dist/lib/libcuda.so.1
 python3 tests/proxy/summary_fill.py dist/lib/libcuda.so.1
 python3 tests/proxy/reported_traps.py dist/lib/libcuda.so.1
+python3 tests/proxy/mixed_gpus.py dist/lib/libcuda.so.1
 ```
 
 The first checks filtered kernel counts and enumeration with a stand-in driver, including
@@ -711,6 +718,25 @@ completion of a link of such PTX by the program, the layer says, once, what the 
 (naming NCCL's CUDA 12 build for NCCL's kernels only); and that a cubin
 that the driver's linker made from such PTX, given as the relocatable fat binary of a wrapper, has
 its kernel said. It needs a C compiler.
+The twenty-second checks a process with a V100 beside a later GPU, and one with later GPUs only
+(issue #27), with the stand-in of the fourth made to list devices of chosen architectures: with
+later cards only (sm_86; sm_86 and sm_89), a bare cubin for sm_80 and PTX for sm_75 loaded as
+libraries, with a context and without, reach the driver as the program gave them (the same
+pointer), nothing is said of a translation or a refusal, and the kernel that the layer does not
+translate is given; with a V100 and an sm_86 card, the cubin loaded under the later card's context,
+the V100's or none, and with the later card listed first, reaches the driver in a fat binary of the
+program's cubin, byte for byte, labelled sm_80, beside its translation labelled sm_70 (read back by
+the test's own parser), the PTX likewise beside its text lowered for sm_70 (not deferred, under
+`VF_LAZY=1` too); the kernel not translated is refused (218, NULL) in the V100's context and given in
+the later card's, looked up in either order, and that handle launched in the V100's context is
+refused and not launched; beside them, a Turing card (sm_75), which takes the V100's translation, and
+an sm_90 card, which runs neither code, are refused it at its lookup, and the Turing card at the
+launch of the handle given on the sm_86 card. The V100's entries are, byte for byte, what a process
+of V100s only is given, without the layer's cache and with one shared by three processes in both
+orders (V100s only, later cards only, both), under `VF_LAZY=0` and `1`, a later-only process after a
+V100-only one taking nothing adapted. A process of V100s only (the control) is given the translation
+alone and its PTX deferred, as before. Every case but the control fails without the change of issue
+#27. It needs a C compiler.
 
 ### Forwarding stack test (`tests/forward/`)
 
@@ -741,7 +767,7 @@ leave empty: `tests/scripts/untouched-home.sh`); `scripts/build.sh`; `fit_api.sh
 `graph_fit.sh`, `lifecycle.sh`, `library_entries.py`, `readonly_tables.py`, `driver_capability.py`,
 `link_refusals.py`, `nccl_remedy.py`, `launch_guard.py`, `fault.py`, `driver_calls.py`, `guard_stress.sh`, `jitlink_fork.py`, `safe_mode.py`,
 `log_lines.py`, `summary_file.py`, `summary_fill.py`, `nocode_launch.py`, `told.py`, `profile_failure.py`, `ptx_version.py`,
-`parallel_threads.py`, `reported_traps.py` and `nvml_capability.py` of `tests/proxy/`; `tests/forward/stack.sh` and
+`parallel_threads.py`, `reported_traps.py`, `mixed_gpus.py` and `nvml_capability.py` of `tests/proxy/`; `tests/forward/stack.sh` and
 `tests/forward/bf16.sh`; `tests/scripts/kernel-log.sh`; `launcher.sh` under `dash` and under `bash --posix`;
 `tests/python/triton_tc.py` (without a Triton);
 `tests/gpu/torch-workers.py` and `tests/gpu/vllm-engine-verdicts.py`; `install.py` under `dash`

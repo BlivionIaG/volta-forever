@@ -1,0 +1,317 @@
+"""A process with a V100 beside a later GPU, or with later GPUs only (issue #27), against the stand-in
+for the driver of launch_guard.py (guard_mock_driver.c), made to list devices of chosen
+architectures (`device_count`, `device_arch`).
+
+The driver loads a library (cuLibraryLoadData) for every GPU of the process, whatever context is
+current at the load. Until this test, the layer adapted the image of every library for the V100,
+and a bare cubin had nowhere to keep its code beside the translation: cuBLASLt 12.9, which loads
+bare cubins for sm_80 on an RTX 3090, had them replaced by machine code for the V100, which the 3090
+cannot run, also in a process that saw only the 3090. What must hold:
+
+  later-only     a process whose GPUs are all later cards (sm_86): the driver is given the program's
+                 images as they are (the same pointer), with a context and without; nothing is said
+                 of a translation or a refusal; a kernel that the layer does not translate is given
+  mixed-*        a V100 (device 0) and an sm_86 card (device 1), a context on each: a bare cubin for
+                 sm_80, loaded under the later card's context, the V100's, or none, is given to the
+                 driver in a fat binary of the program's cubin, byte for byte, labelled sm_80, and its
+                 translation, labelled sm_70; a kernel not translated is refused in a context on the
+                 V100, and given in one on the later card, in either order of the lookups; that kernel,
+                 launched in the V100's context, is refused, in the later card's, launched
+  text-*         PTX for sm_75 loaded as a library: in the mixed process, under VF_LAZY=1 too, a fat
+                 binary of the program's text, byte for byte (labelled sm_75), and the text lowered for
+                 sm_70; in the later-only process, the text as it is
+  mixed-between  beside a V100 and an sm_86 card, a Turing card (sm_75), which takes the V100's
+                 translation of a cubin for sm_80, and an sm_90 card, which runs neither: the kernel
+                 not translated is refused at its lookup on both, and the handle given on the sm_86
+                 card refused at its launch on the Turing card
+  v100-only      (control) a process with V100s only: the translation alone, as before; PTX deferred
+                 under VF_LAZY=1, as before
+  cache          two processes and more sharing the layer's cache, in both orders, VF_LAZY=0 and 1: a
+                 later-only process after a V100-only one takes nothing adapted; the V100's entry of
+                 the mixed process's fat binary is the V100-only process's translation, byte for byte
+
+Run with python3 tests/proxy/mixed_gpus.py path/to/libcuda.so.1. Each case runs in a process of its
+own.
+"""
+import ctypes as c
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+KERNELS = Path(__file__).resolve().parents[1] / "kernels"
+INVALID_PTX = 218
+REFUSED = b"k_not_translated"  # in k_told's code for sm_80 only, which the layer does not translate
+TRANSLATED = b"k_bf16_sum"
+
+
+def cubin_len(cubin):
+    """How far a cubin reaches: its section headers, or its program headers (as the stand-in reads)."""
+    programs, sections = struct.unpack_from("<QQ", cubin, 0x20)
+    program_entry, program_count, section_entry, section_count = struct.unpack_from("<HHHH", cubin, 0x36)
+    return max(programs + program_entry * program_count, sections + section_entry * section_count)
+
+
+def entries(image):
+    """The (kind, architecture, payload) of each entry of a fat binary (stored uncompressed): the
+    payload of a PTX entry without its zero bytes, of a cubin without the bytes after it."""
+    if image[:4] != struct.pack("<I", 0xBA55ED50):
+        return None
+    size, offset, found = struct.unpack_from("<Q", image, 8)[0], 16, []
+    while offset < 16 + size:
+        kind = struct.unpack_from("<H", image, offset)[0]
+        header, stored = struct.unpack_from("<IQ", image, offset + 4)
+        sm = struct.unpack_from("<I", image, offset + 0x1c)[0]
+        payload = image[offset + header:offset + header + stored]
+        found.append((kind, sm, payload.rstrip(b"\0") if kind == 1 else payload[:cubin_len(payload)]))
+        offset += header + stored
+    return found
+
+
+def cubin_sm(cubin):
+    flags = struct.unpack_from("<I", cubin, 0x30)[0]
+    return (flags >> 8) & 0xFF if cubin[8] >= 8 else flags & 0xFF
+
+
+def cubin_for(sm):
+    """The machine code for `sm` of k_told's fat binary: a bare cubin, as a library loads one."""
+    for kind, arch, payload in entries((KERNELS / "k_told.135.sm75-sm80.fatbin").read_bytes()):
+        if kind == 2 and arch == sm:
+            return payload  # (as far as it reaches: the driver is given it so)
+    raise AssertionError(f"no sm_{sm} code")
+
+
+CUBIN = cubin_for(80)
+TEXT = (KERNELS / "k_basic.135.sm75.ptx").read_bytes()
+
+
+class Process:
+    """The layer over the stand-in, which lists devices of the architectures `archs`."""
+
+    def __init__(self, proxy, mock, archs):
+        self.api = c.CDLL(proxy)
+        self.driver = c.CDLL(mock)
+        c.c_int.in_dll(self.driver, "device_count").value = len(archs)
+        table = (c.c_int * 8).in_dll(self.driver, "device_arch")
+        for i, arch in enumerate(archs):
+            table[i] = arch
+        assert self.api.cuInit(0) == 0
+        self.contexts = []
+        for device in range(len(archs)):
+            context = c.c_void_p()
+            assert self.api.cuCtxCreate_v2(c.byref(context), 0, device) == 0
+            self.contexts.append(context)
+        self.kept = []
+
+    def current(self, device):
+        """Make the context on `device` current; None: no context."""
+        context = None if device is None else self.contexts[device]
+        assert self.api.cuCtxSetCurrent(context) == 0
+
+    def library(self, image, under):
+        """A library of `image`, loaded with the context on `under` current: its handle, and the image
+        that the driver was given (None when it is the program's own, at the same address)."""
+        self.current(under)
+        buffer = c.create_string_buffer(image)
+        self.kept.append(buffer)
+        handle = c.c_void_p()
+        assert self.api.cuLibraryLoadData(c.byref(handle), buffer, None, None, 0, None, None, 0) == 0
+        given = c.c_void_p.in_dll(self.driver, "library_image").value
+        size = c.c_size_t.in_dll(self.driver, "library_size").value
+        return handle, None if given == c.addressof(buffer) else c.string_at(given, size)
+
+    def kernel(self, library, name, under):
+        self.current(under)
+        kernel = c.c_void_p()
+        return self.api.cuLibraryGetKernel(c.byref(kernel), library, name), kernel
+
+    def launch(self, kernel, under):
+        """What a launch of `kernel` answers with the context on `under` current, and whether the
+        driver launched it."""
+        self.current(under)
+        before = c.c_uint.in_dll(self.driver, "launched").value
+        result = self.api.cuLaunchKernel(kernel, 1, 1, 1, 1, 1, 1, 0, None, None, None)
+        return result, c.c_uint.in_dll(self.driver, "launched").value - before
+
+
+def log():
+    path = Path(os.environ["VF_LOG"])
+    return path.read_text() if path.exists() else ""
+
+
+def save(name, data):
+    """For the parent: what this process gave the driver."""
+    out = os.environ.get("MIXED_OUT")
+    if out and data is not None:
+        Path(out, name).write_bytes(data)
+
+
+def kept_beside(given, original, kind, sm):
+    """`given` is a fat binary of `original`, byte for byte, labelled `sm`, and of one entry for sm_70
+    (machine code for sm_70 when `kind` is 2, else PTX lowered for sm_70): that entry's payload."""
+    found = entries(given) if given else None
+    assert found is not None, "the driver was not given a fat binary"
+    assert (kind, sm, original.rstrip(b"\0") if kind == 1 else original) in found, \
+        f"the program's code is not in the fat binary as an entry for sm_{sm}: {[(k, s) for k, s, _ in found]}"
+    made = [payload for k, s, payload in found if s == 70]
+    assert len(found) == 2 and len(made) == 1, [(k, s) for k, s, _ in found]
+    if kind == 2:
+        assert made[0][:4] == b"\x7fELF" and cubin_sm(made[0]) == 70
+    else:
+        assert b".target sm_70" in made[0]
+    return made[0]
+
+
+def later_only(p):
+    """Later cards only: nothing adapted, with a context and without, nothing said; every kernel given."""
+    for under in (0, None):
+        library, given = p.library(CUBIN, under)
+        assert given is None, f"under {under}: the driver was not given the program's cubin"
+        assert p.kernel(library, REFUSED, 0)[0] == 0
+        _, given = p.library(TEXT, under)
+        assert given is None, f"under {under}: the driver was not given the program's text"
+    said = [line for line in log().splitlines()
+            if "translated" in line or "retargeted" in line or "cannot run on this GPU" in line]
+    assert not said, said
+
+
+def mixed(p, under, order):
+    """A V100 and a later card: the cubin kept beside its translation, whatever context is current at
+    the load; the kernel not translated refused on the V100 and given on the later card, looked up in
+    either order; launched on the V100, refused."""
+    library, given = p.library(CUBIN, under)
+    save("cubin-sm70", kept_beside(given, CUBIN, 2, 80))
+    answers = {device: p.kernel(library, REFUSED, device) for device in order}
+    assert answers[0][0] == INVALID_PTX and not answers[0][1].value, answers[0]
+    assert answers[1][0] == 0 and answers[1][1].value, answers[1]
+    assert p.kernel(library, TRANSLATED, 0)[0] == 0 and p.kernel(library, TRANSLATED, 1)[0] == 0
+    kernel = answers[1][1]
+    assert p.launch(kernel, 0) == (INVALID_PTX, 0), "launched on the V100"
+    assert p.launch(kernel, 1) == (0, 1), "not launched on the later card"
+
+
+def text(p):
+    """PTX loaded as a library: kept beside what is lowered for sm_70, not deferred."""
+    _, given = p.library(TEXT, 1)
+    save("text-sm70", kept_beside(given, TEXT, 1, 75))
+
+
+def v100_only(p):
+    """(Control.) V100s only: the translation alone; the text deferred under VF_LAZY=1."""
+    _, given = p.library(CUBIN, 0)
+    assert given and entries(given) is None and cubin_sm(given) == 70, "not the translation alone"
+    save("cubin-sm70", given)
+    _, given = p.library(TEXT, 0)
+    if os.environ.get("VF_LAZY") == "0":
+        assert given and b".target sm_70" in given and entries(given) is None
+        save("text-sm70", given.rstrip(b"\0"))
+
+
+CASES = {
+    "later-only": ([86], later_only),
+    "later-only-two": ([86, 89], later_only),
+    "mixed-later": ([70, 86], lambda p: mixed(p, 1, (1, 0))),
+    "mixed-v100": ([70, 86], lambda p: mixed(p, 0, (0, 1))),
+    "mixed-none": ([70, 86], lambda p: mixed(p, None, (1, 0))),
+    "mixed-later-first": ([86, 70], lambda p: mixed_reordered(p)),
+    "mixed-between": ([70, 86, 75, 90], lambda p: mixed_between(p)),
+    "text-mixed": ([70, 86], text),
+    "text-later-only": ([86], lambda p: later_only(p)),
+    "v100-only": ([70, 70], v100_only),
+}
+
+
+def mixed_between(p):
+    """A V100, an sm_86 card and a Turing card (sm_75), which cannot run a cubin for sm_80 and takes
+    the V100's translation of it (as it takes code for sm_70 of any fat binary): there the kernel not
+    translated is refused at its lookup, and the handle that the sm_86 card was given is refused at
+    its launch; an sm_90 card, which runs neither, is not given it either."""
+    library, given = p.library(CUBIN, 1)
+    kept_beside(given, CUBIN, 2, 80)
+    assert p.kernel(library, REFUSED, 2)[0] == INVALID_PTX, "given on the Turing card"
+    assert p.kernel(library, REFUSED, 3)[0] == INVALID_PTX, "given on the sm_90 card"
+    assert p.kernel(library, TRANSLATED, 2)[0] == 0
+    found, kernel = p.kernel(library, REFUSED, 1)
+    assert found == 0 and kernel.value
+    assert p.launch(kernel, 2) == (INVALID_PTX, 0), "launched on the Turing card"
+    assert p.launch(kernel, 0) == (INVALID_PTX, 0), "launched on the V100"
+    assert p.launch(kernel, 1) == (0, 1), "not launched on the sm_86 card"
+
+
+def mixed_reordered(p):
+    """The later card is device 0 (CUDA_VISIBLE_DEVICES naming it first): the same, by device."""
+    library, given = p.library(CUBIN, 0)
+    kept_beside(given, CUBIN, 2, 80)
+    assert p.kernel(library, REFUSED, 0)[0] == 0
+    assert p.kernel(library, REFUSED, 1)[0] == INVALID_PTX
+
+
+def child(proxy, mock, case):
+    archs, run = CASES[case]
+    run(Process(proxy, mock, archs))
+
+
+def run(proxy, mock, case, tmp, **settings):
+    env = dict(os.environ, VF_REAL_LIBCUDA=mock, VF_PROXY_CACHE="0", VF_LOG=str(Path(tmp) / f"{case}.log"),
+               VF_LOG_LEVEL="2")
+    env.update(settings)
+    Path(env["VF_LOG"]).unlink(missing_ok=True)
+    done = subprocess.run([sys.executable, __file__, proxy, mock, case], env=env, timeout=300,
+                          capture_output=True, text=True)
+    label = " ".join(f"{k}={v}" for k, v in settings.items() if k != "MIXED_OUT")
+    print(f"{'ok  ' if done.returncode == 0 else 'FAIL'}  {case} {label}".rstrip())
+    if done.returncode != 0:
+        print("      " + (done.stderr.strip().splitlines() or ["(nothing)"])[-1])
+    return done.returncode == 0
+
+
+def cache(proxy, mock, tmp, order, lazy):
+    """Processes sharing one cache, in `order`: what each gives the driver, compared."""
+    where = Path(tmp) / f"cache-{'-'.join(order)}-{lazy}"
+    ok = True
+    outputs = {}
+    for case in order:
+        out = where / f"out-{case}"
+        out.mkdir(parents=True)
+        outputs[case] = out
+        ok &= run(proxy, mock, case, tmp, VF_PROXY_CACHE=str(where / "cache"), VF_LAZY=lazy, MIXED_OUT=str(out))
+    both = [outputs[case] / "cubin-sm70" for case in ("mixed-later", "v100-only")]
+    same = all(path.exists() for path in both) and both[0].read_bytes() == both[1].read_bytes()
+    print(f"{'ok  ' if same else 'FAIL'}  cache {' then '.join(order)} VF_LAZY={lazy}: the V100's entry is the "
+          "V100-only process's translation")
+    return ok and same
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4:
+        child(*sys.argv[1:])
+        sys.exit(0)
+    proxy = sys.argv[1]
+    with tempfile.TemporaryDirectory() as tmp:
+        mock = str(Path(tmp) / "guard.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-Wl,-Bsymbolic", "-o", mock,
+                        Path(__file__).with_name("guard_mock_driver.c")], check=True)
+        ok = True
+        for case in CASES:
+            for lazy in ("1", "0"):
+                ok &= run(proxy, mock, case, tmp, VF_LAZY=lazy)
+        # The V100's entries of the mixed process are what a V100-only process makes, without a cache.
+        outs = {}
+        for case in ("v100-only", "text-mixed", "mixed-later"):
+            outs[case] = Path(tmp) / f"plain-{case}"
+            outs[case].mkdir()
+            ok &= run(proxy, mock, case, tmp, VF_LAZY="0", MIXED_OUT=str(outs[case]))
+        for what, mixed_case in (("text-sm70", "text-mixed"), ("cubin-sm70", "mixed-later")):
+            both = [outs[case] / what for case in ("v100-only", mixed_case)]
+            same = all(path.exists() for path in both) and both[0].read_bytes() == both[1].read_bytes()
+            print(f"{'ok  ' if same else 'FAIL'}  {what}: the V100's entry of the mixed process is the V100-only "
+                  "process's image")
+            ok &= same
+        for lazy in ("1", "0"):
+            ok &= cache(proxy, mock, tmp, ("v100-only", "later-only", "mixed-later"), lazy)
+            ok &= cache(proxy, mock, tmp, ("mixed-later", "later-only", "v100-only"), lazy)
+        print("PASS mixed_gpus: a later card is given its own code, in a process with a V100 and without"
+              if ok else "FAIL mixed_gpus")
+        sys.exit(0 if ok else 1)

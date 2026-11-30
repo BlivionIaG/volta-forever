@@ -110,9 +110,34 @@ the layer refuses is refused at those public calls too (section 5).
 In a machine that also has a later card, a module loaded into a context on that card
 (`cuModuleLoadData` and its variants, `cuModuleLoad`, `cuLinkAddData`, `cuLinkAddFile`) is given
 to the driver as the program gave it: the proxy asks the driver which device the current
-context is on. A library (`cuLibraryLoadData`) is loaded for every context of the
-process, the V100's included, so its code is adapted wherever it is loaded; a fat binary
-keeps the entries of the other cards.
+context is on. A library (`cuLibraryLoadData`, `cuLibraryLoadFromFile`) is loaded by the
+driver for every GPU of the process, whatever context is current at the load, so what the
+proxy does with it depends on the GPUs of the process (`hooks::gpus`): asked of the driver
+once, after `cuInit`, for every device that it lists (not for the contexts made so far), and
+kept once it answers for each.
+
+- **No V100** (a process that `CUDA_VISIBLE_DEVICES` leaves with a later card only): nothing
+  is adapted, before the cache is consulted; without a context, a load is answered as one in a
+  context on a later card.
+- **A V100 and a later card** (`Gpus::Mixed`): the image keeps the program's code beside what
+  replaces it. A fat binary keeps the entries it replaces (`Policy::keep_sources`, set for
+  every library load, `images::ForLibrary`); a bare cubin or a PTX text that is adapted is put
+  in a fat binary of its own (`images::beside_original`): the program's code, labelled with
+  the architecture of its header (`fatbin::NewEntry::of_cubin`, `of_ptx`), and the
+  replacement for sm_70. The driver takes for each GPU what it takes of any fat binary
+  (machine code of the GPU's major architecture and of the same or a lower minor one, else PTX
+  of the highest architecture not above the GPU's). The library is not deferred ("Lazy kernel compilation"):
+  its stand-in could hold only the V100's PTX. A kernel refused for the V100 is refused at its
+  lookup in a context on the V100 or with none, and left to the driver in a context on a card
+  that takes the program's own code of the library (`hooks::refused_here`; which card does is
+  `images::OwnCode`, kept with the library: an RTX 3090 for a cubin for sm_80, not a Turing card,
+  which takes the translation); its launch on the V100, or on a card that takes what the layer
+  made, is refused (`kernels::verdict`).
+- **V100s only**, or the driver has not answered: as before.
+
+What the translation cache keeps is the code made for the V100, the same in a process of V100s
+only and in a mixed one; a later card is always given the program's own code, never from the
+cache, and the manifests of deferred libraries are read only where libraries are deferred.
 
 ### Fat binaries and what is chosen
 
@@ -320,7 +345,8 @@ There are two origins of refusal:
 A module's adapted PTX may hold dozens of entry functions, but a run typically uses
 one or two. The driver's JIT compiles every entry on `cuLibraryLoadData`. To avoid
 compiling tens of megabytes of rewritten PTX at once, the proxy compiles each kernel
-on demand (`crates/vf-proxy/src/lazy.rs`, `VF_LAZY`, on by default):
+on demand (`crates/vf-proxy/src/lazy.rs`, `VF_LAZY`, on by default; not in a process with a
+later card beside the V100, whose libraries carry each card's code, section 3):
 
 - At `cuLibraryLoadData`, the adapted PTX is kept in memory and a small stand-in
   module (header only) is loaded for a valid handle.
@@ -373,7 +399,9 @@ that they write. A first run of the demonstrator takes seconds instead of minute
 The proxy caches what it worked out for each image in a directory of the user
 (`~/.cache/volta-forever/proxy` by default, `VF_PROXY_CACHE`), so that a later run
 neither adapts nor analyses the same module again, nor translates its machine code
-again (`crates/vf-proxy/src/cache.rs`).
+again (`crates/vf-proxy/src/cache.rs`). What it keeps is made for the V100: a process
+without one does not read it, and a later card beside one takes the program's own code
+(section 3).
 
 What is cached, keyed by a 128-bit hash of the image, the adaptation policy and the
 build identity of the layer:
@@ -521,8 +549,10 @@ code (the capability told: told 8.0, a program whose PTX is for sm_75 is answere
 and 8.0). A caller with code of its own for the V100, which is told the truth, and a
 direct client of the launcher without GPU code of its own, which is told 7.5 for the
 device, get the driver's answers (7.0 and 7.0 for the latter's PTX for sm_75, where a
-GPU of 7.5 says 7.5). On a later card, the code of a deferred
-library or of a library loaded from PTX text is the layer's there too, and is
+GPU of 7.5 says 7.5). On a later card, the code of a library is the program's own
+(section 3: a library of a process with a later card keeps it beside the V100's and is
+not deferred); where the driver did not say which GPUs the process has, the code of a
+deferred library or of a library loaded from PTX text is the layer's there too, and is
 answered the same, at most the card's architecture. Translated machine code keeps the
 architecture of its PTX in its header (`docs/translator.md`), which the driver gives.
 

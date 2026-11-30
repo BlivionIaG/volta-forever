@@ -69,6 +69,19 @@ static int find_object(void *handle) {
     return -1;
 }
 
+// The bytes of an image: a fat binary (its header says how far it reaches; the layer's PTX in one is
+// stored as it is, in which the names of its entries are read), else text.
+static size_t extent(const char *image) {
+    unsigned magic;
+    unsigned long long size;
+    if (!image) return 0;
+    memcpy(&magic, image, 4);
+    if (magic != 0xBA55ED50u) return strlen(image);
+    memcpy(&size, image + 8, 8);
+    return 16 + size;
+}
+
+static int name_index(int owner, const char *name);
 static int new_object(int kind, const char *text) {
     int i = 0;
     while (i < object_hw && objects[i].live) ++i;
@@ -82,12 +95,16 @@ static int new_object(int kind, const char *text) {
     objects[i].kind = kind;
     objects[i].live = 1;
     objects[i].context = current;
-    for (const char *p = text; p && (p = strstr(p, ".entry ")) && objects[i].count < NAMES;) {
+    // (Of a fat binary with two texts, the program's and the layer's, each name once.)
+    const char *end = text + extent(text);
+    for (const char *p = text; p && (p = memmem(p, end - p, ".entry ", 7)) && objects[i].count < NAMES;) {
         p += 7;
         int n = 0;
-        while (p[n] && p[n] != '(' && p[n] != ' ' && p[n] != '\n' && n < 31) ++n;
-        memcpy(objects[i].names[objects[i].count], p, n);
-        objects[i].names[objects[i].count++][n] = 0;
+        while (p + n < end && p[n] && p[n] != '(' && p[n] != ' ' && p[n] != '\n' && n < 31) ++n;
+        char name[32];
+        memcpy(name, p, n);
+        name[n] = 0;
+        if (name_index(i, name) < 0) memcpy(objects[i].names[objects[i].count++], name, n + 1);
     }
     return i;
 }

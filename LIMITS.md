@@ -1189,7 +1189,7 @@ What `VF_CUBLAS_BF16_TC=1` and `VF_CUBLAS_BF16_SKINNY=1` change is in `INSTALL.m
 
 Any use of several GPUs from PyTorch goes through NCCL: `torch.distributed` (a process for each GPU), `torch.nn.DataParallel` (one process with several GPUs) and SGLang's tensor parallelism (below). Two builds of NCCL run on V100s through the layer: the CUDA 13 build of the wheels, since 0.1.6, and the CUDA 12 build, which has code for Volta and starts at once: fetch it with `vf fetch --only libnccl` and start the program through `vf`, which gives it that build in place of the wheel's. The CUDA 12 build stays the one to use where the start matters (below).
 
-**The CUDA 13 build (`nvidia-nccl-cu13` 2.30.7, measured).** Its code is PTX for sm_120 and machine code for sm_75 and later; the layer cannot translate that machine code (its relocatable objects carry relocations in code: 1,196 of 1,258 functions refused), so it adapts the PTX. Nearly every function of its collectives holds instructions of multicast memory (`multimem.*`: 7,896 in 373 functions), behind tests of flags that only its NVLink-SHARP transport sets: the step counters of its simple protocol, for one, are read with `multimem.ld_reduce` only on a connection made for multicast. The PTX manual leaves these instructions undefined without a multicast address, and a V100 cannot have one: the 580 driver answers 0 to `CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED` and 801 (`CUDA_ERROR_NOT_SUPPORTED`) to `cuMulticastGetGranularity` and `cuMulticastCreate`, without the layer and through it, and NCCL says `NVLS multicast support is not available`. Until 0.1.5 the layer refused every kernel that might reach such an instruction: 41 of the 53 kernels of NCCL's device-linked image, and 18 of its 82 kernels for symmetric memory; the first collective failed. Since 0.1.6, where the driver says that no GPU of the process can take part in multicast, each such instruction, and not its function, is replaced by a reported trap, and the kernels are given (`docs/emulations.md`, "What is refused"): none of the 53 is refused, and of the 82 only the 17 that copy with `cp.async.bulk` and wait on `mbarrier` transaction counts, which NCCL 2.30 chooses on sm_100 and later only, with `NCCL_SYM_TMA_ENABLE=1`, and goes on without (it ignores a lookup that fails). The kernels given so are said at the default level in one line for each image (how many, the forms, the first three names; each kernel from `VF_LOG_LEVEL=2`), and the report at exit counts them. Reached all the same, a reported trap stops the kernel with an assertion that the driver writes (``volta-forever:1: FUNCTION: block: [...], thread: [...] Assertion `FORM cannot run on this GPU: ...` failed.``), the program gets `CUDA_ERROR_ASSERT` (710), the layer's report of the fault names the kernel with what it was given with, and the context ends; in the one run that reached one on purpose (`tests/gpu/run.sh` with `VF_TEST_FAULTS=1`, case `reported-fault`), the GPU wrote one Xid 43 line, and the next process ran on it. Where a GPU of the process can take part in multicast (a later card beside the V100: a library compiled kernel by kernel gives it the V100's PTX), where the driver cannot be asked, and with `VF_REPORTED_TRAPS=0`, those kernels are refused as before 0.1.6, and the first refusal of a kernel of NCCL's collectives says that the CUDA 12 build is the remedy. In the first two cases the line after the first of these refusals gives the driver's answer, which is otherwise said from `VF_LOG_LEVEL=2` only (a program without such a kernel hears nothing of multicast at the default level).
+**The CUDA 13 build (`nvidia-nccl-cu13` 2.30.7, measured).** Its code is PTX for sm_120 and machine code for sm_75 and later; the layer cannot translate that machine code (its relocatable objects carry relocations in code: 1,196 of 1,258 functions refused), so it adapts the PTX. Nearly every function of its collectives holds instructions of multicast memory (`multimem.*`: 7,896 in 373 functions), behind tests of flags that only its NVLink-SHARP transport sets: the step counters of its simple protocol, for one, are read with `multimem.ld_reduce` only on a connection made for multicast. The PTX manual leaves these instructions undefined without a multicast address, and a V100 cannot have one: the 580 driver answers 0 to `CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED` and 801 (`CUDA_ERROR_NOT_SUPPORTED`) to `cuMulticastGetGranularity` and `cuMulticastCreate`, without the layer and through it, and NCCL says `NVLS multicast support is not available`. Until 0.1.5 the layer refused every kernel that might reach such an instruction: 41 of the 53 kernels of NCCL's device-linked image, and 18 of its 82 kernels for symmetric memory; the first collective failed. Since 0.1.6, where the driver says that no GPU of the process can take part in multicast, each such instruction, and not its function, is replaced by a reported trap, and the kernels are given (`docs/emulations.md`, "What is refused"): none of the 53 is refused, and of the 82 only the 17 that copy with `cp.async.bulk` and wait on `mbarrier` transaction counts, which NCCL 2.30 chooses on sm_100 and later only, with `NCCL_SYM_TMA_ENABLE=1`, and goes on without (it ignores a lookup that fails). The kernels given so are said at the default level in one line for each image (how many, the forms, the first three names; each kernel from `VF_LOG_LEVEL=2`), and the report at exit counts them. Reached all the same, a reported trap stops the kernel with an assertion that the driver writes (``volta-forever:1: FUNCTION: block: [...], thread: [...] Assertion `FORM cannot run on this GPU: ...` failed.``), the program gets `CUDA_ERROR_ASSERT` (710), the layer's report of the fault names the kernel with what it was given with, and the context ends; in the one run that reached one on purpose (`tests/gpu/run.sh` with `VF_TEST_FAULTS=1`, case `reported-fault`), the GPU wrote one Xid 43 line, and the next process ran on it. Where a GPU of the process can take part in multicast (a later card beside the V100), where the driver cannot be asked, and with `VF_REPORTED_TRAPS=0`, those kernels are refused as before 0.1.6, and the first refusal of a kernel of NCCL's collectives says that the CUDA 12 build is the remedy. In the first two cases the line after the first of these refusals gives the driver's answer, which is otherwise said from `VF_LOG_LEVEL=2` only (a program without such a kernel hears nothing of multicast at the default level).
 
 What it costs. The adapted code is 248 MB of PTX (136 MB as NCCL gives it), which the driver compiles when NCCL loads it in each process: on the first start, about 15 minutes of one core in each process, all at once (two ranks: a run of 545 s cut off by its time limit, then 411 s more for one process; `ptxas` of CUDA 12.9 took 1,100 CPU-seconds for the same objects), and 20 to 23 s of the layer's adaptation in each process at every start (the layer's cache does not keep what it makes of the relocatable objects of a device-linked image). Before the driver compiles an image given with reported traps that has 16 MiB of PTX or more, the layer says so once in the process, at the default level: the image, how much PTX, that the first compilation can take many minutes and is then kept in the driver's cache, and, for kernels of NCCL's collectives, that NCCL's CUDA 12 build starts in seconds (`vf fetch --only libnccl`). The driver keeps the compiled code in its cache (`CUDA_CACHE_PATH`, by default `~/.nv/ComputeCache`): about 383 MB, which its default limit of 1 GiB holds (measured: with the limit unset, nothing of NCCL's was evicted when other code was compiled; with 256 MiB, 134 MB of it was). That cache is shared by all the code that the driver compiles, the oldest used first out, so where other programs fill it or a smaller limit is set, raise `CUDA_CACHE_MAXSIZE` (up to 4294967296) and keep `CUDA_CACHE_PATH` on a directory that lasts. With that cache, on two Tesla V100-SXM2-32GB over NVLink (P2P/CUMEM, driver 580.178.04, 2026-11-25), `tests/gpu/nccl.sh` of 24410aa (all-reduce of sums in five types and max and min in int32, broadcast, all-gather, reduce-scatter, reduce, send and receive, all-to-all, on 1 to 4,194,304 elements of small integers, every value equal to the CPU's) passed in 38 to 46 s with the CUDA 13 build and 10 to 11 s with the CUDA 12 build 2.32.6, in one job, alternated: an all-reduce of 64 MiB of float32 reached a bus bandwidth of 33.3 GB/s (median of 3 runs; 32.9 to 33.8) against 34.8 (34.7 to 35.5), one of 8 bytes took 77.8 µs against 80.9 (the two builds are not the same version of NCCL). Since then `tests/gpu/nccl.sh` compares floats exactly too (float64, float32, float16 and bfloat16, sums of values that every order adds exactly, max and min), and pins each of NCCL's algorithms and protocols in a pass of its own (Ring and Tree with Simple, LL and LL128; NCCL's lines say what ran): 388 cases passed with each build, in 83 s with the CUDA 13 build and 37 s with the CUDA 12 build, which ran the same algorithms and protocols. SGLang 0.5.23 with `--tp-size 2 --disable-custom-all-reduce` (its all-reduces through NCCL) and Qwen2.5-0.5B-Instruct in float16 was ready in 142 s with the CUDA 13 build and 109 s with the CUDA 12 build, and gave the CPU's greedy tokens (48 for each of 3 prompts, three times) in the same 0.14 to 0.20 s a request.
 
@@ -1218,6 +1218,65 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 /tmp/vf-peer-copy
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 vf /tmp/vf-peer-copy
 ```
 
+## A V100 beside a later GPU
+
+The layer adapts code for the V100 only. Which GPUs a process has is asked of the driver once,
+after `cuInit`, for every device that it lists (those that `CUDA_VISIBLE_DEVICES` leaves, in the
+order of `CUDA_DEVICE_ORDER`), not for the contexts made so far: a process that makes its context
+on the later card first, and on the V100 later, is a process with both from its first load.
+`VF_LOG_LEVEL=2` says the answer when a GPU of the process is not a V100.
+
+- **A process that sees later GPUs only** (on a machine with a V100 and an RTX 3090, a process
+  started with `CUDA_VISIBLE_DEVICES` naming the 3090): nothing is adapted. The driver is given
+  every module and library as the program gave it, and the layer's cache is not read. Until this
+  release the image of a library was adapted all the same: cuBLASLt 12.9 loads bare cubins for
+  sm_80 on an RTX 3090 (with `cuLibraryLoadData`), which were replaced by their translation for
+  the V100, which that card cannot run, and its kernels that the layer does not translate were
+  refused; a `torch.mm` in float16 failed with `CUBLAS_STATUS_INTERNAL_ERROR`
+  ([issue #27](https://github.com/nbald/volta-forever/issues/27)).
+- **A process with both.** A module (`cuModuleLoad` and its variants, `cuLinkAddData`,
+  `cuLinkAddFile`) is loaded into one context: adapted in a context on the V100, given as it is in
+  a context on the later card. A library (`cuLibraryLoadData`, `cuLibraryLoadFromFile`) is loaded
+  by the driver for every GPU, whatever context is current at the load (or none), so its image
+  carries the code of each: a fat binary keeps the entries that the layer replaces beside their
+  replacements, and a bare cubin or a PTX text that the layer adapts is put in a fat binary of its
+  own, the program's code (labelled with the architecture its header names) beside what the layer
+  made for sm_70. The driver takes for each GPU the entry that it takes of any program's fat
+  binary: machine code of the GPU's major architecture and of the same or a lower minor one, the
+  highest such, else the PTX of the highest architecture not above the GPU's, compiled. An RTX
+  3090 (sm_86) takes a cubin for sm_80 as the program gave it, and the V100 the translation; a card
+  that cannot run the program's code takes what the layer made (beside a cubin for sm_80, a Turing
+  card takes the translation for sm_70, which runs there). A kernel that cannot run on the V100 is
+  refused at its lookup (`cuLibraryGetKernel`, the enumeration of a library's kernels) in a context
+  on the V100 and with no context, and given in a context on a card that takes the program's own
+  code of the library, which runs it; launched in a context on the V100 all the same, or on a card
+  that takes what the layer made (that Turing card), it is refused (218). Such a library is
+  loaded whole: `VF_LAZY` does not apply to libraries in such a process (a library compiled kernel
+  by kernel holds the V100's PTX only), so the first start of a program with a large library of
+  PTX takes longer there. The layer's cache holds only what is made for the V100: what a later
+  card is given is never taken from it.
+- **What is not right in such a process.** The libraries that `vf` routes to their CUDA 12.9
+  builds (cuBLAS and the others, `INSTALL.md`) are routed for the whole process. cuBLAS and
+  cuBLASLt 12.9 carry machine code for sm_80, sm_86, sm_89, sm_90 and Blackwell's sm_100, sm_103,
+  sm_120 and sm_121, and PTX for sm_120: every later card sold today is served by them. A card of
+  a later architecture than these would have only that PTX, compiled by the driver, and whether
+  cuBLASLt 12.9 chooses kernels for it is not known: give such a card a process of its own, without
+  `vf`. A CUDA 13 cubin's header does not tell `sm_90a` from `sm_90`: a bare cubin of such an
+  architecture that the layer adapts is labelled with the number alone. Only a GPU of that
+  architecture runs it, as without the layer. The kernels that may reach a multicast instruction
+  stay refused in a process with a GPU that can take part in multicast ("Several GPUs and NCCL").
+- **What was measured.** By the project, only with a stand-in for the driver that lists devices of
+  chosen architectures (`tests/proxy/mixed_gpus.py`): the project's machines have V100s only. The
+  reporter of issue #27 (Tesla V100-PCIE-32GB beside a GeForce RTX 3090, driver 580.178.04,
+  PyTorch 2.14.0+cu130, vLLM 0.34.0) measured a patch of theirs on 0.1.6, which gave a bare cubin to
+  the driver as it is when loaded in a context on the later card. With it, a float16 `torch.mm` on
+  each card matched the CPU in every arrangement (the 3090 alone: largest error 0.031, where 0.1.6
+  failed with 14 kernels refused; the V100 alone: 0.045; both in one process: 0.031 and 0.046; also
+  with `VF_LAZY=0` and with `VF_PROXY_CACHE=0`). vLLM's own tensor parallelism on both cards, in one
+  process tree through `vf`, gave the same answers as one process per card at the same speed. This
+  release keeps the 3090's cubin beside the V100's translation instead (the same code for the 3090);
+  it was not run on such a machine.
+
 ## What was not tried
 
 - A program on several GPUs in one process, beyond the test kernels. `tests/gpu/multi-gpu.sh`
@@ -1226,15 +1285,8 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 vf /tmp/vf-peer-copy
   graphs and copies between the GPUs); the review of 2026-11-22 ran PyTorch on four V100s in one
   process, and the driver API from four threads on four devices, with no wrong result. No script of
   the repository runs a program on several GPUs in one process.
-- A machine with a V100 and a later GPU. Modules loaded into a context on the later card are
-  given to the driver as the program gave them; this is tested with a stand-in for the driver
-  only. A library (`cuLibraryLoadData`) is loaded for every card: its fat binary keeps the entries
-  that are replaced for the V100 beside their replacements, and the later card takes its own. A
-  kernel refused for the V100 is given in the module that the driver gives for the library in a
-  context on the later card, and refused when it is taken from the library (`cuLibraryGetKernel`,
-  which is for every card); a handle to it that the program holds all the same is launched in a
-  context on the later card and refused on the V100. A library whose PTX is compiled kernel by
-  kernel (deferred) gives the later card the V100's PTX.
+- A machine with a V100 and a later GPU, by the project: what the layer does there, and what a
+  user measured, is in "A V100 beside a later GPU".
 - MPS (the Multi-Process Service), and several processes on one V100, by the project. An outside
   tester ran the two runner processes of one Ollama 0.40.4 through the layer, adapting, compiling
   and writing the layer's and the driver's caches at once, each reply the same text as alone; and

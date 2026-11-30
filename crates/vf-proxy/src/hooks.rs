@@ -469,16 +469,134 @@ unsafe fn load_adapted(
 }
 
 /// Whether code loaded into the current context is for the GPU this library adapts code for: the
-/// context's device is of that architecture, or the driver does not say which device it is on
-/// (without a context, a load fails anyway). In a machine that also has a later card, a context on
-/// that card is given the program's code as it is. (A library, `cuLibraryLoadData`, is loaded for
-/// every context of the process, the V100's included: its code is adapted, and a fat binary keeps
-/// the entries of the other cards beside what replaces them, `images::ForLibrary`.)
+/// context's device is of that architecture; without a context, or when the driver does not say
+/// which device it is on, whether a GPU of the process is (`gpus`; a module load fails anyway
+/// without a context). In a machine that also has a later card, a context on that card is given the
+/// program's code as it is. (A library, `cuLibraryLoadData`, is loaded for every GPU of the
+/// process: see `gpus`.)
 pub(crate) fn context_needs_adapting() -> bool {
     let device = real!(cuCtxGetDevice: unsafe extern "C" fn(*mut c_int) -> CUresult);
     let mut ordinal = -1;
     let known = unsafe { device(&mut ordinal) } == CUDA_SUCCESS;
-    !known || device_needs_adapting(ordinal)
+    if known {
+        device_needs_adapting(ordinal)
+    } else {
+        gpus() != Gpus::NoneAdapted
+    }
+}
+
+/// The GPUs of the process, for the code of the libraries it loads, which the driver loads for each
+/// of them (`cuLibraryLoadData`: into every context, or into a context when a kernel is needed
+/// there), whatever context is current at the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gpus {
+    /// Every GPU is of the architecture this library adapts code for, or the driver did not say
+    /// (before `cuInit`, or an error): images are adapted as they always were.
+    Adapted,
+    /// None is (a process that sees only a later card, by `CUDA_VISIBLE_DEVICES` or because the
+    /// machine has no V100): nothing is adapted; the driver is given the program's code as it is.
+    NoneAdapted,
+    /// Some are and some are not (a V100 beside a later card): the image of a library keeps the
+    /// later card's code beside what replaces it for the V100 (`images::ForLibrary`), and the
+    /// lookup of a kernel refused for the V100 is answered by the driver in a context on a card that
+    /// takes that code (`refused_here`).
+    Mixed,
+}
+
+/// What `gpus` answers, once the driver answered for every device (0: not asked yet).
+static GPUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The GPUs of this process, of every device that the driver lists (those that
+/// `CUDA_VISIBLE_DEVICES` leaves, in any order), not of the contexts made so far: a process that
+/// makes a context on its later card first is `Mixed` from its first load. Asked of the driver at
+/// the first question after it answers (after `cuInit`), and kept: the devices of a process do not
+/// change once the driver is initialized. Until the driver answers for every device, `Adapted`, not
+/// kept.
+pub(crate) fn gpus() -> Gpus {
+    match GPUS.load(Relaxed) {
+        1 => return Gpus::Adapted,
+        2 => return Gpus::NoneAdapted,
+        3 => return Gpus::Mixed,
+        _ => {}
+    }
+    let count = real!(cuDeviceGetCount: unsafe extern "C" fn(*mut c_int) -> CUresult);
+    let get = real!(cuDeviceGet: unsafe extern "C" fn(*mut c_int, c_int) -> CUresult);
+    let capability = real!(cuDeviceComputeCapability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult);
+    let mut devices = 0;
+    if unsafe { count(&mut devices) } != CUDA_SUCCESS || devices <= 0 {
+        return Gpus::Adapted;
+    }
+    let device_sm = config().policy.device_sm;
+    let mut others = Vec::new();
+    for ordinal in 0..devices {
+        let (mut device, mut major, mut minor) = (0, -1, -1);
+        if unsafe { get(&mut device, ordinal) } != CUDA_SUCCESS
+            || unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS
+        {
+            return Gpus::Adapted;
+        }
+        let sm = (major * 10 + minor) as u32;
+        if sm != device_sm {
+            others.push(format!("{ordinal} (sm_{sm})"));
+        }
+    }
+    let (answer, kept) = match others.len() {
+        0 => (Gpus::Adapted, 1),
+        n if n == devices as usize => (Gpus::NoneAdapted, 2),
+        _ => (Gpus::Mixed, 3),
+    };
+    if GPUS.swap(kept, Relaxed) == 0 {
+        match answer {
+            Gpus::Adapted => {}
+            Gpus::NoneAdapted => log::info(format_args!(
+                "no GPU of this process ({devices} asked) is one this library adapts code for (sm_{device_sm}): the \
+                 code of its modules and libraries is given to the driver as it is"
+            )),
+            Gpus::Mixed => log::info(format_args!(
+                "GPU {} of this process {} not one this library adapts code for (sm_{device_sm}): the image of a \
+                 library, which the driver loads for every GPU, keeps their own code beside what replaces it, and \
+                 is loaded whole (VF_LAZY does not apply to libraries); a module is adapted only in a context on \
+                 a GPU of sm_{device_sm}",
+                others.join(", "),
+                if others.len() == 1 { "is" } else { "are" }
+            )),
+        }
+    }
+    answer
+}
+
+/// Whether the lookup of kernel `name` in `handle`, refused for the GPU this library adapts code
+/// for, is refused here: always, but for a library (not deferred) of a process with a later card,
+/// looked up in a context on a card that takes the program's own code of it, which such a library
+/// keeps (`Gpus`, `images::OwnCode`): an RTX 3090 for a cubin for sm_80, not a Turing card, which
+/// takes the V100's translation. A launch of the kernel in a context on the V100 is refused all the
+/// same (`guard`). (The kernel that `cuLibraryGetKernel` gives is for every context: the program
+/// asks for it again in a context on the V100, and is refused there.)
+fn refused_here(handle: usize, name: &str, library: bool) -> bool {
+    if library
+        && gpus() == Gpus::Mixed
+        && !lazy::is_lazy(handle)
+        && let Some(sm) = current_device().and_then(device_sm)
+        && sm != config().policy.device_sm
+        && images::takes_own_code(handle, sm) == Some(true)
+    {
+        return false;
+    }
+    kernels::refused(handle, name)
+}
+
+/// The device of the current context, if the driver says.
+pub(crate) fn current_device() -> Option<c_int> {
+    let device = real!(cuCtxGetDevice: unsafe extern "C" fn(*mut c_int) -> CUresult);
+    let mut ordinal = -1;
+    (unsafe { device(&mut ordinal) } == CUDA_SUCCESS).then_some(ordinal)
+}
+
+/// The architecture of `device` (86 for 8.6), if the driver says.
+pub(crate) fn device_sm(device: c_int) -> Option<u32> {
+    let capability = real!(cuDeviceComputeCapability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult);
+    let (mut major, mut minor) = (-1, -1);
+    (unsafe { capability(&mut major, &mut minor, device) } == CUDA_SUCCESS).then(|| (major * 10 + minor) as u32)
 }
 
 /// Whether `device` is of the architecture this library adapts code for, or the driver does not
@@ -788,7 +906,7 @@ unsafe fn lookup(
         return find();
     }
     let name = unsafe { CStr::from_ptr(c_name) }.to_string_lossy();
-    if kernels::refused(handle, &name) {
+    if refused_here(handle, &name, through == told::Through::Library) {
         if !kernel_out.is_null() {
             unsafe { *kernel_out = std::ptr::null_mut() };
         }
@@ -1096,18 +1214,31 @@ unsafe extern "C" fn library_load_data(
     if !lazy::options_readable(jit_options, jit_values, jit_count) {
         return call(code);
     }
+    // A process without a GPU of the architecture this library adapts code for takes nothing
+    // adapted, from the cache either (until issue #27 a bare cubin loaded by cuBLASLt 12.9 on an RTX
+    // 3090 was replaced by its translation for the V100, which that card cannot run).
+    let gpus = gpus();
+    if gpus == Gpus::NoneAdapted {
+        let result = call(code);
+        unsafe { images::loaded_as_is(result, library) };
+        return result;
+    }
+    // Deferred, the image would be compiled kernel by kernel from its PTX for the V100, which the
+    // later card of a process that has one would be given too: such a process loads it whole, with
+    // the code of each GPU (`Gpus::Mixed`).
+    let deferred = lazy::enabled() && gpus != Gpus::Mixed;
 
     // Proxy cache: hash the original image before adapting it.  On a cache hit the adaptation
     // and analysis are skipped entirely.  A copy of the original bytes is kept so that the
     // fallback path (materialization, dependent entries) can adapt later.
-    let original_bytes = if lazy::enabled() && crate::cache::enabled() {
+    let original_bytes = if deferred && crate::cache::enabled() {
         unsafe { images::image_bytes(code, None) }
     } else {
         None
     };
     let cache_key = original_bytes.as_deref().map(crate::cache::key_for);
 
-    if lazy::enabled()
+    if deferred
         && let Some(ref ck) = cache_key
         && let Some(manifest) = crate::cache::load_manifest(ck)
     {
@@ -1162,7 +1293,7 @@ unsafe extern "C" fn library_load_data(
     // The CUDA linker needs all relocatable objects together. Loading only the primary binary
     // through the single-module lazy path would discard their PTX and external definitions.
     if replacement.has_prelinked_objects() {
-        if lazy::enabled()
+        if deferred
             && unsafe {
                 lazy::setup_linked(
                     library,
@@ -1195,7 +1326,7 @@ unsafe extern "C" fn library_load_data(
     }
 
     // Try lazy compilation: defer JIT of a multi-entry PTX module.
-    if lazy::enabled() {
+    if deferred {
         let adapted_data = replacement.data_bytes().to_vec();
         if unsafe {
             lazy::setup(
@@ -1341,7 +1472,8 @@ unsafe extern "C" fn library_load_from_file(
     {
         return from_file();
     }
-    let replacement = if path.is_null() {
+    // (As for cuLibraryLoadData: nothing adapted in a process without a GPU that needs it.)
+    let replacement = if path.is_null() || gpus() == Gpus::NoneAdapted {
         None
     } else {
         images::adapt_file("cuLibraryLoadFromFile", unsafe { CStr::from_ptr(path) })
@@ -1543,7 +1675,7 @@ impl Enumeration {
         let mut allowed = Vec::new();
         for handle in entries {
             let name = self.name_of(handle)?;
-            if !kernels::refused(self.owner as usize, &name) {
+            if !refused_here(self.owner as usize, &name, self.library) {
                 allowed.push(handle);
             }
         }
