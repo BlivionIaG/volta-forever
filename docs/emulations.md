@@ -507,10 +507,13 @@ operands are `e4m3`, the halves stay divided by 256, without `mul.rn.f16x2` (NaN
 bytes (`896 + 16`). With one `e4m3` operand only, its halves are the exact values, as in a plain
 product (section 8 says why).
 
+The instructions below are those of one conversion, the widening of its 16-bit operand and
+the move to its result included.
+
 | Form | Instructions | Exact |
 |---|---|---|
-| `cvt.rn.f16x2.e4m3x2` | 14 (12 in `fp8_pair`; 31 PTX / 21 SASS in the test kernel) | yes |
-| `cvt.rn.f16x2.e5m2x2` | 3 (1 `prmt.b32`; 20 PTX / 13 SASS in the test kernel) | yes |
+| `cvt.rn.f16x2.e4m3x2` | 14 | yes |
+| `cvt.rn.f16x2.e5m2x2` | 3 | yes |
 
 **Encode (f32 to FP8).** The value (divided by 256 for `e4m3`) is cut to a half towards
 zero (`cvt.rz.f16.f32`), a bit records whether the cut dropped anything, and the byte is

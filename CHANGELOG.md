@@ -43,7 +43,7 @@
 - Under `VF_ALIGNED_ROWS=0`, a forward low-zero-bits dataflow pass over the PTX control-flow graph elides the per-load runtime 16-byte alignment check on `ldmatrix` instructions whose addresses are statically proven 16-byte aligned across all paths from function entry (`docs/emulations.md`).
 - The proxy cache now stores LZ4-compressed retargeted PTX/fatbin images (`.p`) so subsequent starts skip re-adapting cached modules and libraries materialized on fallback, validates bounded decompressed lengths, keys restored lazy libraries by each load's own policy, and tracks directory size incrementally instead of rescanning on every cache write.
 - Driver hook call counters (`COUNTS`) are incremented only when statistics are asked for (`VF_STATS`).
-- FP8 decoding (`cvt.rn.{f16x2,bf16x2}.e4m3x2`, plain `m16n8k32` FP8 products, and `kind::mxf8f6f4` operand decode) unpacks `e4m3` and upper `e5m2` bytes with `prmt.b32` and merges `e4m3` sign/NaN bits with `lop3.b32` (removing bit-mask shifts, `shr.u32` upper-pair unpacks, and `sub.u32` NaN masks), and `kind::mxf8f6f4` folds `e4m3`'s `2^8` factor into UE8M0's exponent bias (omitting `HMUL2`) while keeping the 8-step Volta summation chain so every decode, plain FP8 product, and `kind::mxf8f6f4` product stays bit-for-bit identical (`tests/gpu/run.sh`: `fp8-bits`).
+- FP8 conversions and products take fewer instructions. A pair of `e4m3` bytes becomes its pair of halves by `prmt.b32` and `lop3.b32` (no shifts to unpack the upper pair, no `sub.u32` for the NaN), the upper pair of `e5m2` bytes by one `prmt.b32`, and a `kind::mxf8f6f4` product with two `e4m3` operands leaves their halves divided by 256 (no `HMUL2`) and puts the `2^16` into the exponent of scale_A's UE8M0 bytes. Times on a V100, over those of the layer before (640 blocks of 128 threads, 2,000 turns): the conversion `cvt.rn.f16x2.e4m3x2` 0.87, plain `e4m3` products 0.82 to 0.85, `kind::mxf8f6f4` on two `e4m3` operands, one product a turn, 0.78 to 0.90, on `e4m3` and `e5m2` 0.77 to 0.90. Every result is the same, bit for bit, compared word for word on a V100: the conversions of the 65,536 pairs of bytes, the single products of the 65,536 pairs of bytes (plain and `kind::mxf8f6f4` at eight pairs of scales, the four pairs of types), and 16 sets of 131,072 sums of 32 products (plain and `kind::mxf8f6f4`, the four pairs of types). `tests/gpu/run.sh` (`fp8-bits`) pins the conversions, products of the 14 subnormal `e4m3` bytes, and the `kind::mxf8f6f4` sums against the words of the layer before. With one `e4m3` operand only, its halves divided by 256 changed 718 of the 1,048,576 sums of mixed types (`docs/emulations.md`, section 8): that operand keeps its exact halves (pull request #12, by midhatn).
 
 ### Tests
 
@@ -75,6 +75,14 @@
 - `tests/gpu/run.sh` (`runtime-13.5-ptx`): cuBLAS 13.5's sgemm is expected to run through the
   layer (`sgemm check: 0 wrong`, `cublasSgemm -> 0`), where its kernel was refused (pull request
   #9, by themactep).
+- `tests/gpu/run.sh` (`fp8-bits`, 237 cases; `tests/kernels/fp8_bits.c`): the four conversions
+  `cvt.rn.{f16x2,bf16x2}.{e4m3x2,e5m2x2}` of the 65,536 pairs of bytes, bit for bit with the NaN
+  halves, against their definition; plain and `kind::mxf8f6f4` products of the 14 subnormal
+  `e4m3` bytes, whose sums are exact (pull request #12, by midhatn); and 16 sets of 131,072
+  `kind::mxf8f6f4` sums of 32 products, the four pairs of types, most not exact in f32, against
+  the words that the layer before pull request #12 gave on a V100 (`tests/kernels/blackwell/
+  k_mxf8_sums.cu`). Seven of those sets fail when the `e4m3` operand of a product of mixed types
+  is decoded to its values divided by 256.
 
 ## 0.1.6 (2026-11-25)
 
