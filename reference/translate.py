@@ -319,8 +319,11 @@ class Borrowed:
             if unannounced(d):
                 never |= bits(d.writes)
         # (`top`: the highest register that may be taken. The function's own highest; or, with
-        # a budget, registers above it too, which hold nothing anywhere.)
-        self.top = f.highest if top is None else max(top, f.highest)
+        # a budget, registers above it too, which hold nothing anywhere. Never past R254, the
+        # last register there is: at VF_BORROW=8 a function with products may take 16 above its
+        # own, and for one whose own reach R240 `kept` gave RZ and R256 to uniform predicates
+        # before the attempt was refused for its registers; the Rust translator stopped there.)
+        self.top = min(f.highest if top is None else max(top, f.highest), 254)
         self.busy = [(b | never) & ((1 << 255) - 1) for b in busy]
         # To make room (`victims_at`): what each instruction reads or writes itself, the
         # registers that receive a result nothing announces, the function's highest register.

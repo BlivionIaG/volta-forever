@@ -63,6 +63,16 @@
   changed at some setting holds `UFLO`. The two translators give the same bytes on the 16 cubins
   that changed (at `VF_BORROW=8` on 15: on the other, of cuDNN, the Rust translator stops on an
   index out of bounds, as on `main`) (pull request #22, by midhatn).
+- `vf-translate` (and the layer) stopped with an index out of bounds (`regset_test`, exit 101) at
+  `VF_BORROW=8` only, on a function with tensor-core products whose registers reach R240: there
+  the attempt at level 3 may take 16 registers above the function's own, and the search for a
+  register to hold a uniform predicate (`Borrowed::kept`) went past R254, the last register there
+  is. Since 0.1.0; one cubin of cuDNN in the held-out corpus (`engines_precompiled` 0473). The
+  reference translator gave such a predicate RZ and then R256, and the attempt was refused right
+  after for its registers. Registers that may be taken stop at R254 in both translators now: that
+  function is refused at `VF_BORROW=8` ("more registers than there are"), as by the reference,
+  which gives the same bytes; no other translation changes. Unit test
+  `borrowed_registers_stop_at_the_last_one` of `vf-sass`.
 
 ### Changed
 

@@ -14,6 +14,9 @@ use super::context::entries;
 use super::parse::FuncData;
 use super::{Refused, RegSet, regset_andnot, regset_empty, regset_or, regset_set, regset_test, unannounced};
 
+/// The last register there is (R255 is RZ): what `Borrowed::top` never goes past.
+pub(super) const LAST_REGISTER: u32 = 254;
+
 /// Precomputed per-function liveness and stack-depth facts shared across borrow-level attempts.
 pub(super) struct BorrowedPrepared {
     busy: Arc<Vec<RegSet>>,
@@ -311,10 +314,16 @@ impl BorrowedPrepared {
 
     pub(super) fn instantiate(&self, fd: &FuncData, all_in_memory: bool, top_override: Option<u32>) -> Borrowed {
         let n = fd.src.len();
+        // (Never past R254, the last register there is: R255 is RZ. At `VF_BORROW=8` a function
+        // with products may take 16 registers above its own, and one whose own reach R240 had a
+        // `top` past the register set: `kept` went on to R255 and stopped the translator at
+        // R256, where the reference gave RZ and R256 to uniform predicates before the attempt
+        // was refused for its registers.)
         let top = match top_override {
             Some(t) => t.max(fd.highest),
             None => fd.highest,
-        };
+        }
+        .min(LAST_REGISTER);
         let mut taken: Vec<RegSet> = vec![regset_empty(); n];
         let mut homes: HashMap<u32, u32> = HashMap::new();
         let mut spans: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -389,7 +398,8 @@ impl BorrowedPrepared {
 /// it calls does; a call elsewhere reads every register the function names; at a return every
 /// one of them is alive. R0 and R1 are never taken (R1 is the stack).
 pub(super) struct Borrowed {
-    /// The highest register the program uses.
+    /// The highest register that may be taken: the program's highest, or above it with a
+    /// budget (`instantiate`); never past `LAST_REGISTER`.
     pub(super) top: u32,
     /// The function's own highest register (before any budget override).
     pub(super) highest: u32,

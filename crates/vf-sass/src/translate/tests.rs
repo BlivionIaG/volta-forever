@@ -474,6 +474,26 @@ fn borrowed_no_shared_home_for_overlapping_lives() {
     }
 }
 
+/// The registers above a function's own that a budget lets it take stop at R254, the last
+/// register there is. At `VF_BORROW=8` a function with products whose registers reach R251 has
+/// a budget of 16 more: `kept` (a register for a uniform predicate through its lives) gave R255,
+/// which is RZ, and then stopped the translator on an index past the register set (a cubin of
+/// cuDNN, 0.1.0 to 0.1.6).
+#[test]
+fn borrowed_registers_stop_at_the_last_one() {
+    let reads: Vec<(u8, u32, u8)> = (2..=251).map(|r| (LETTER_R, r, 0)).collect();
+    let fd = make_borrow_func(&[(&reads, &[])], 255, &[], &[], false);
+    assert_eq!(fd.highest, 251);
+    let mut b = Borrowed::new(&fd, true, Some(fd.highest + 16)).unwrap();
+    assert_eq!(b.top, 254);
+    for r in 252..=254 {
+        assert_eq!(b.kept(&[0]), Some(r));
+    }
+    assert_eq!(b.kept(&[0]), None);
+    assert_eq!(b.kept(&[0]), None);
+    assert_eq!(b.free_at(0, 1, &regset_empty()), None);
+}
+
 /// One register is enough where the sequence needs one (pool with width 1).
 #[test]
 fn borrowed_pool_width_one() {
