@@ -365,8 +365,10 @@ Printed for each control and cubin: the number of problems; `=` when the control
 nothing in that cubin's translation, its map or its lives (it has nothing of what the control
 takes away, and says nothing); or `refused` when all that the control changed is functions that
 the translator then refused: they are traps, and nothing of what the control did reaches the
-validator. The exit status is 0 when the translation as it is has no problem and every control is
-objected to in every cubin whose translation it changes, but the cases of RIGHT_THERE (below).
+validator (for `written_pair` also when no instruction has a pair that it writes in the result:
+the translator refused every such pair and translated otherwise, `pairs_written`). The exit
+status is 0 when the translation as it is has no problem and every control is objected to in
+every cubin whose translation it changes, but the cases of RIGHT_THERE (below).
 (Until 2026-11-23 a control objected to in one cubin passed here, whatever the others.) Which cubins: ones that have what the controls take away
 (predicates saved, a P2R of the program next to a uniform predicate, a call that is told where
 to return). With -c, only the controls named (and the translation as it is). With -u, the
@@ -1632,9 +1634,10 @@ RIGHT_THERE = {
     ('1', 'alive_home', '0142.sm_75.cubin'): FREE_TOO,
     ('1', 'no_borrow_wait', 'k_params.sm75.cubin'): NOTHING_IN_FLIGHT,
     ('1', 'no_borrow_wait', '0142.sm_75.cubin'): NOTHING_IN_FLIGHT,
-    ('1', 'written_pair', '0086.sm_75.cubin'): ('the translator gives level 2 up for the pair (a borrowed register '
-                                                'receives a result that nothing announces) and translates the four '
-                                                'functions at level 1, with pairs that their instructions do not write'),
+    # (`written_pair` at VF_BORROW=1 in cuDNN's 0086 was a case here until 2026-12-01: the
+    # translator gives level 2 up for the pairs and translates the four functions at level 1, with
+    # pairs that their instructions do not write. It is `refused` since, as every such cubin:
+    # pairs_written().)
     ('default', 'held_busy_l3', '0854.sm_75.cubin'): ROUTINE_ONLY,
     ('8', 'held_busy_l3', '0854.sm_75.cubin'): ROUTINE_ONLY,
 }
@@ -1673,6 +1676,25 @@ def naming_code(data):
                 s.data = struct.pack('<QQ', offset, (own << 32) | (info & 0xffffffff)) + s.data[16:]
                 return container.write()
     return None
+
+
+def pairs_written(mc, source, lives):
+    """Whether the translation whose lives are `lives` gives an instruction of the original
+    `source` (the bytes of the cubin) a pair of which it writes a register (a `pool` line): what
+    `written_pair` makes. Where it gives none, the translator gave up what it was trying when it
+    was given such pairs (a borrowed register that receives a result nothing announces: level 2)
+    and translated the function otherwise, at level 1 with pairs above the program's registers:
+    the translation then differs from the one as it is, and nothing of the control is in it.
+    (Until 2026-12-01 such a cubin counted as changed by the control, and `triton_dot.sm_75.cubin`
+    at `VF_BORROW=1` as a hole of the validator, which rightly found nothing.)"""
+    original = elf.Elf(source)
+    for name, width, first, how, offsets in lives:
+        section = original.section('.text.' + name) if how == 'pool' else None
+        for at in offsets if section is not None else ():
+            d = mc.decode(75, int.from_bytes(section.data[at:at + 16], 'little'))
+            if d is not None and any(letter == 'R' and first <= register < first + width for letter, register in d.writes):
+                return True
+    return False
 
 
 def frozen(row):
@@ -3047,6 +3069,8 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         newly = refused_only(out, listing, lives, report, untouched[path], rest)
         if newly:
             return 'refused', '%d functions refused by the translator, among them %s' % (len(newly), min(newly)[:60])
+        if control == 'written_pair' and not pairs_written(mc, source, lives):
+            return 'refused', 'the translator refused every pair that the control gave, and translated otherwise'
     new = os.path.join(out_dir, os.path.basename(path))
     open(new, 'wb').write(out)
     with open(new + '.map', 'w') as f:
