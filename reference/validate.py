@@ -5333,12 +5333,32 @@ def main():
                 d70 = mc.decode(70, int.from_bytes(code[new:new + 16], 'little'))
                 if what != 'whole row' and d70 is not None and any(letter == 'R' and register in held for letter, register in d70.writes):
                     problems.append('%s+0x%x: writes a register that holds a row, and is no load of a row: %s' % (name[:40], new, tb[new // 16]))
-            # One scoreboard per interfering group of halves of pairs: interference is derived
-            # independently from what each half's four translated HMMA.884 steps read and write
-            # (WAW, RAW, WAR on any decoded register). Every half waits for its group's scoreboard
-            # on STEP0 (`halves_schedule`). Whole-row loads whose program load named no scoreboard
-            # announce on one scoreboard, and every half reading a register written by such a load
-            # waits for that scoreboard on STEP0.
+            # One scoreboard for the halves of pairs: each waits for the ones before it on it; a
+            # load whose program's load named none says there that its rows have arrived. The
+            # instruction that does nothing before conversions waits for every scoreboard,
+            # fifteen cycles before the first shuffle: a conversion reads a register where
+            # nothing of the program did, so no wait of the program is known to cover it, and
+            # fifteen cycles is the longest an instruction that names no scoreboard is waited
+            # for (and more than the eight after which a product's result can be read by
+            # something else). The shuffles say on a scoreboard when they are done
+            # and what follows them waits for it.
+            boards = {half[9] for half in halves}
+            if len(boards) > 1:
+                problems.append('%s: the halves of pairs do not all say on one scoreboard when their result is there' % name[:40])
+            board = next(iter(boards)) if len(boards) == 1 else None
+            for old, (role, destination, where, also, arrive, _) in row_loads.items():
+                if arrive and arrive != {board}:
+                    problems.append('%s (from 0x%x): a whole-row load whose program\'s load named no scoreboard does not say its rows are there where the halves of pairs wait' % (name[:40], old))
+            # Besides, from the decoded steps of the halves (pull request #23), checked whatever the
+            # two rules above find: the halves that interfere (one writes a register that the other
+            # reads or writes, by what each of its four HMMA.884 steps reads and writes, not by the
+            # plan) say on one scoreboard; a whole-row load whose program's load named none says on
+            # one scoreboard that its rows have arrived; and a half that reads, as its A or its B,
+            # a register that such a load wrote on a way to it waits for that scoreboard on its
+            # first step. With the two rules above, which hold every half of a function to one
+            # scoreboard, these find nothing more on a translation that keeps them; they are what
+            # would still hold if halves were ever put on several scoreboards, which the two rules
+            # above do not allow.
             if halves:
                 parent_h = list(range(len(halves)))
                 def find_h(u):
