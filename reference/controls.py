@@ -1040,6 +1040,16 @@ def patched(control):
         finally:
             load['also'] = was
 
+    # (The controls of halves below and those of companions wrap `half_of_pair(self, i, d,
+    # wait)` and `accompanied(self, i, plan)`, as `halfswap`, `halfk`, `inplace` and `stepfast`
+    # do: translate.py calls each at one place, with the arguments in their places. They take
+    # `i`, the first, by its place and give the others on as they come; a call by names would
+    # end the control's process with a TypeError, which controls.sh reports, and none could take
+    # one argument for another, as `unpaired` did of `Function.translate` until it bound them by
+    # name. Each alters every call, so every attempt of the translator. What one keeps from a call
+    # to the next is kept beside the plan it was worked out for (`interfering`, `compnonwhole`),
+    # so that an attempt with another plan works it out again; `halfsource` notes the products it
+    # moved, for `run` to tell a cubin where it moved none.)
     def halfsplit(self, i, *args):
         new = half_of_pair(self, i, *args)
         if i in self.q.sites and self.q.sites[i]['half'] == 0 and len(self.q.sites) >= 2:
@@ -1165,8 +1175,13 @@ def patched(control):
         return accompanied(self, i, plan)
 
     def compnonwhole(self, i, plan):
+        # (The place and the root are the plan's: worked out again for each plan that the
+        # function is translated with, at every attempt, and kept beside the plan they were
+        # worked out for. As the control was first written, the first plan's were kept on the
+        # function: a later attempt with a plan of other roots would make a companion of a root
+        # that plan does not have.)
         if plan is self.q.made_before and self.q.roots:
-            if not hasattr(self, '_compnonwhole_at'):
+            if getattr(self, '_compnonwhole_cfg', None) is None:
                 import qflow
                 cfg = qflow.CFG(self.src, self.tables).build(self.mc)
                 reachable, work = set(), [0]
@@ -1176,19 +1191,26 @@ def patched(control):
                         continue
                     reachable.add(u)
                     work.extend(cfg.succ[u])
-                root = next(iter(self.q.roots))
+                self._compnonwhole_cfg = (cfg, reachable)
+            cfg, reachable = self._compnonwhole_cfg
+            q = self.q
+            key = (frozenset(q.roots), frozenset(q.made_before), frozenset(q.made_after), frozenset(q.before), frozenset(q.after),
+                   frozenset(q.loads), frozenset(q.sites), frozenset(self.delayed))
+            kept = getattr(self, '_compnonwhole_at', None)
+            if kept is None or kept[0] is not q or kept[1] != key:
+                root = next(iter(q.roots))
                 candidates = [p for p in range(1, len(self.src))
                               if p in reachable and not cfg.whole[p]
-                              and p not in self.q.made_before and p not in self.q.made_after
-                              and p not in self.q.before and p not in self.q.after
-                              and p not in self.q.loads and p not in self.q.sites
+                              and p not in q.made_before and p not in q.made_after
+                              and p not in q.before and p not in q.after
+                              and p not in q.loads and p not in q.sites
                               and cfg.kind[p] == 'plain']
                 pick = next((p for p in candidates if p not in self.delayed), candidates[0] if candidates else None)
-                if pick is None and not cfg.whole[0] and 0 not in self.q.made_before and 0 not in self.q.before:
+                if pick is None and not cfg.whole[0] and 0 not in q.made_before and 0 not in q.before:
                     pick = 0
-                self._compnonwhole_at = (pick, [root]) if pick is not None else (None, None)
-            pick, roots = self._compnonwhole_at
-            if i == pick:
+                kept = self._compnonwhole_at = (q, key, pick, [root])
+            _, _, pick, roots = kept
+            if pick is not None and i == pick:
                 return accompanied(self, i, {i: roots})
         return accompanied(self, i, plan)
 
