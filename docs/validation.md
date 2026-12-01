@@ -28,7 +28,7 @@ translator at their defaults; what ran on a GPU ran on one Tesla V100-SXM2-32GB 
 
 ## 2. The independent validator
 
-`reference/validate.py` (5,800 lines of Python) reads an sm_75 cubin, its translation, and the
+`reference/validate.py` (6,300 lines of Python) reads an sm_75 cubin, its translation, and the
 map of the translation: for each instruction of the result, which instruction of the original it
 comes from and what was done to it. It was written to check a translation whichever translator
 made it. The map is the translator's own, so it is checked first, and so is everything else that
@@ -143,31 +143,42 @@ the function leads to an unknown place, and no call is between them.
 **Pairs of products on whole rows** (`docs/pairs.md`). The validator checks the sequences: a
 register that holds a row is written by loads of rows only, and the loads with one destination
 put the same rows in the same registers; the registers of a half of a pair are the rows of the
-loads of its operands; a half has its other half, and adds to what its products add to; each
-interfering group of halves (derived independently by decoding every half's four translated
-`HMMA.884` steps and checking write/write, read/write and write/read register overlaps, not from
-plan fields) says on one scoreboard when its results are there, and every half waits for the
-scoreboard on which any reaching whole-row load whose program load named no scoreboard announces
-its rows (checked against the half's decoded `Ra` and `Rb` reads); the conversions of the
-accumulators wait for every scoreboard, fifteen cycles before their first shuffle, and what
-follows them waits for them. For companions (`docs/pairs.md`, section 12), the validator checks
-that companion lane offsets (`companion: lane`) and shuffles (`companion`) sit behind the same
-fifteen-cycle all-scoreboard settlement, that each companion register is disjoint from all other
-registers of the translation and never written elsewhere, that companions stand on every path
-from a maker to each load that uses them (with no intervening write of the root), and that
-whole-row loads through companions either read the companion directly or redo a valid plain
-mirrored instruction whose reaching definition is unique. On any instruction the translation
-itself synthesizes (other than `same`, `ordinary registers`, `selection` and `without its cache
-hint`, which may keep marks inherited from the original instruction), every mark of register
-reuse (`.reuse`, decoded from Volta's `TABLES_opex_*` table) must name a real register, must not
-be written by the instruction itself, and must be read in the same operand slot by the
-immediately following instruction; a reuse mark without the no-yield stall bit (`16 << USCHED`)
-names a batch instead and is caught by the batch/opex check. Which products may be paired, which
-loads serve which, the state of the accumulators on every path, and companion roots, make places
-(whole places for `made_before`, whole edges for `made_after`), mirrored definitions and standing
-are the plan: the validator gives it to `reference/qcheck.py`, a checker written from the design
-apart from the planner (`reference/pairing.py`), with its own analysis of the flow
-(`reference/qflow.py`), and reports what it objects to.
+loads of its operands; a half has its other half, and adds to what its products add to; the
+halves say on one scoreboard when their results are there, and a load whose program's load named
+no scoreboard says on that one that its rows are there; the conversions of the accumulators wait
+for every scoreboard, fifteen cycles before their first shuffle, and what follows them waits for
+them. Beside these, since pull request #23, from what the four steps of each half read and write
+as they are decoded, not from the plan: the halves that interfere (one writes a register that
+the other reads or writes) say on one scoreboard; such a load says on one scoreboard that its
+rows are there; and a half that reads, as its A or its B, a register that such a load wrote on a
+way to it (by reaching definitions of the validator's own over the ways of the original, with
+what the translation writes, killed only by what is under no guard) waits for that scoreboard
+on its first step. Where the two rules before hold, these find nothing more: they are what would
+still hold if halves were put on several scoreboards, which those two do not allow. The control
+`halfgroups` (section 3) puts pairs that do not interfere on two scoreboards: the first rule
+objects, these do not; `halfsource` splits two pairs that interfere only through the
+accumulators that one of them reads: both object.
+
+A mark of register reuse on an instruction that the translation makes (not one of the program's
+kept as it is, on ordinary registers or without its cache hint, nor a selection, which keep the
+marks of the original) names a register, which that instruction does not write and the very next
+instruction reads in the same operand. Marks without the stall bit that makes them marks name a
+batch, which the rule of batches objects to ("The schedule").
+
+Companions (`docs/pairs.md`, section 12), which the Python reference makes with
+`VF_COMPANIONS=1` only: their lane offsets and shuffles come after the instruction that does
+nothing and waits for every scoreboard fifteen cycles, before conversions; the register of a
+companion is apart from every other register of the translation, and nothing but its making
+writes it; a whole-row load through companions reads them for its addresses, or does again on
+them the one plain instruction of the program that makes its address register from the root (its
+only reaching definition, the root not written between them).
+
+Which products may be paired, which loads serve which, the state of the accumulators on every
+path, and for companions the roots, where they are made (at whole places, or after an
+instruction whose way on is whole), which loads go through them and that they stand on every way
+to those loads, are the plan: the validator gives it to `reference/qcheck.py`, a checker written
+from the design apart from the planner (`reference/pairing.py`), with its own analysis of the
+flow (`reference/qflow.py`), and reports what it objects to.
 
 ### Predicates
 
@@ -483,7 +494,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 138
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 140
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -539,26 +550,28 @@ five there. On two cubins of the held-out corpus with pairs (cuBLASLt's 2730, cu
 first two are objected to and the five change nothing: no callee at hand has what they take
 away.
 
-Eight more controls came on 2026-11-26 with the validator and plan-checker rules for per-group
-HMMA scoreboards, un-barriered whole-row arrival waits, `.reuse` marks on translation-made
-instructions, and companions (section 2, "Pairs of products on whole rows"): `halfsplit` puts the
-first half of a pair on another scoreboard than its partner while still waiting on its own;
-`halfnoarrive` moves halves off the scoreboard used by an un-barriered whole-row load;
-`halfreuse` marks `Rc` for register reuse on `STEP0` with the no-yield stall bit set (`usched=18`,
-`batch=0`, seen to pass with 0 objections before the reuse rule); `halfnoyield` sets A/B reuse
-marks on `STEP0..2` without the no-yield stall bit (turning them into `batch_t=3`);
-`compnotsettled` shortens the settlement stall before companion shuffles to 2 cycles;
-`compbadlane` corrupts a companion lane offset or shuffle clamp; `compdrop` drops the first
-companion maker; and `compnonwhole` adds a companion make at a reachable non-whole place (seen to
-pass with 0 objections before `qcheck.py`'s whole-place rule). In `tests/sass/controls.sh` across
-all six passes on the 17 checked-in test cubins (`85` of `125` controls objected to, `0` silent,
-`0` missed, `0` problems as it is), `halfsplit`, `halfnoarrive`, `halfreuse` and `halfnoyield`
-each changed and were objected to in `2 of 2` cubins (`k_pairs`, `k_groups`) at the default, and
-`compnotsettled`, `compbadlane`, `compdrop` and `compnonwhole` each changed and were objected to
-in `1 of 1` cubin (`k_pairs`) in the `companions` pass (`VF_COMPANIONS=1`). On 34 cubins (the 17
-test cubins, 15 of PyTorch and 2 held-out), the four pair controls were each objected to in
-`3 of 3` (`k_pairs`, `k_groups`, `0448`) and the four companion controls in `2 of 2` (`k_pairs`,
-`0448`), with `0` problems as it is across all six passes.
+Ten came with pull request #23 (section 2, "Pairs of products on whole rows"; the tables below).
+Of the pull request: `halfsplit`, `halfnoarrive`, `halfreuse` and `halfnoyield`, and the four of
+companions, `compnotsettled`, `compbadlane`, `compdrop` and `compnonwhole`, run in a sixth pass of
+`controls.sh` with `VF_COMPANIONS=1`. Written with it: `halfgroups` and `halfsource`, for the two
+rules on the scoreboards of halves, which the pull request had replaced with its checks derived
+from the steps and which stay as they were, beside those. `halfreuse` passed with 0 problems
+before the rule on marks of reuse, and `compnonwhole` before the checker of plans asked for whole
+places. On the default list of `controls.sh` (55 cubins: 30 of `tests/kernels`, 18 of PyTorch's
+and 7 of the held-out corpus), 2026-12-01, each of the six controls of halves changed the
+translation of `k_pairs`, `k_groups` and PyTorch's 0439, 0448 and 0467 and was objected to in each,
+and each control of companions changed and was objected to in `k_pairs`, 0439, 0448 and 0467. On
+the same translations of `halfgroups` (pairs that do not interfere, on two scoreboards), the
+validator as it was before the pull request and as it is now found 22, 7, 16, 16 and 18 problems,
+and the validator as the pull request had written it none. The whole run, 140 controls in six
+passes: 137 objected to in every cubin whose translation they change, but in the 9 cases of
+`RIGHT_THERE`; `boardless` and `unmasked` change nothing; `copy_after_write` as below; the
+translation as it is at 0 problems in each pass. Three and a half hours with 16 processes, each
+translation validated by the validator as it was before the pull request too: of the 2,352
+translations that the 128 earlier controls which change something made, it objected to 2,339,
+and the validator now to the same 2,339. (It also objected to the four translations as they are
+in the pass of companions, whose companions it did not know: "not a way of rewriting that this
+checks".)
 
 A control may change a translation that stays right, and is then rightly not objected to there:
 `alive_home` moves every home to the next register, which may be free too; `short_home` leaves
@@ -637,7 +650,7 @@ control was written for: a fault often breaks more than one rule.)
 | `slowsaved` | No wait before the first instruction of a life whose stand-in is slow and saved | default: 1 of 1 |
 | `alive_scratch` | The predicate that a minimum or maximum computes into is one that holds something of the program there | default: 18 of 18 |
 
-**Pairs of products on whole rows (13)**
+**Pairs of products on whole rows (19)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
@@ -654,6 +667,21 @@ control was written for: a fault often breaks more than one rule.)
 | `unpermuted` | The conversions use the permutation of the other way | default: 5 of 5 |
 | `unconverted` | The conversions of the first place that has some are left out: every sequence is as the design has it, and the plan is wrong (the checker of plans, qcheck.py, must object: nothing else looks at the states of the accumulators) | default: 5 of 5 |
 | `notalso` | A load whose result in Turing's layout something else reads does not give it (the same: only the checker of plans knows who reads what) | default: 5 of 5 |
+| `halfsplit` | The first half of each pair says on another scoreboard than its other half, with which it shares its accumulators, and waits for it (pull request #23) | default: 5 of 5 |
+| `halfnoarrive` | In a function with a whole-row load whose program's load named no scoreboard, the halves say on another scoreboard and wait for that load's only where the program's instruction did (pull request #23) | default: 5 of 5 |
+| `halfreuse` | The first step of a half marks its accumulator (Rc) for reuse, with the stall bit that makes the bits marks: the next step reads another register there (pull request #23; 0 problems before the rule on marks of reuse) | default: 5 of 5 |
+| `halfnoyield` | The first three steps of a half mark A and B for reuse without that stall bit: the bits then name a batch (pull request #23) | default: 5 of 5 |
+| `halfgroups` | The halves of pairs that do not interfere with a function's first pair (no register that one writes is read or written by the other) say on another scoreboard than it, and still wait for the sequence scoreboard: the rule of one scoreboard objects, the checks derived from the steps do not | default: 5 of 5 (the checks derived from the steps alone: 0 of 5) |
+| `halfsource` | In the ORIGINAL, the first product of a later pair adds to what the first product of the first pair wrote, and that program is translated as it is; the halves of the pair whose first half reads what the other pair writes, and writes nothing of it, say on another scoreboard and do not wait for the sequence scoreboard: two pairs that interfere only through a source register | default: 5 of 5, the derived check of groups among the objections in each |
+
+**Companions (4)**, in the pass with `VF_COMPANIONS=1` (pull request #23)
+
+| Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
+|---|---|---|
+| `compnotsettled` | The instruction before companions stalls 2 cycles, not 15 | companions: 4 of 4 |
+| `compbadlane` | A companion's lane offset, or the clamp of its shuffle, is another | companions: 4 of 4 |
+| `compdrop` | The first place that makes companions leaves them out | companions: 4 of 4 |
+| `compnonwhole` | A companion is also made at a place that is reached and is not whole: every companion still stands, so only the checker of plans can object (0 problems before its rule on whole places) | companions: 4 of 4 |
 
 **Borrowed registers (10)**
 

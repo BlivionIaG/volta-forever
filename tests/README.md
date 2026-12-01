@@ -485,7 +485,7 @@ validator (in `toolkits/`), and the `vf` tool built (`cargo build --release -p v
 |---|---|---|---|
 | `compare.sh` | the Rust translator against the Python reference: bytes, maps, lives, refusals | seconds for the test kernels; a minute for PyTorch's 475 cubins with 48 processes | `reference/`, `vf` tool, cubins |
 | `validate-corpus.sh` | the independent validator over a corpus | a quarter of an hour for PyTorch's 475 cubins with 48 processes | `reference/`, `toolkits/`, cubins |
-| `controls.sh` | every control of the validator, in five passes | 40 minutes with 64 processes for the cubins it names | `reference/`, `toolkits/`, cubins |
+| `controls.sh` | every control of the validator, in six passes | 40 minutes with 64 processes for the cubins it names | `reference/`, `toolkits/`, cubins |
 | `heldout-extract.sh` | extract the cubins of other libraries | minutes | `vf` tool, the libraries |
 | `heldout-validate.sh` | translate and validate the held-out corpus, keeping why each function is refused | an hour with 40 processes | `reference/`, `toolkits/`, the corpus |
 | `fuzz.py` | damaged cubins: the two translators must agree | two and a half minutes for 20,000 mutants with 20 processes | `reference/`, `vf` tool, small cubins |

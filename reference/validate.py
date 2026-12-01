@@ -90,7 +90,11 @@ them), with the translator's tables only for what kind an instruction is and wha
   the reader waits: 8 cycles later by an instruction of the same pipe (double or half
   precision), 9 by any other, and a predicate of DSETP 15 as a guard or by a branch, unless an
   ERRBAR whose scheduling field is DRAIN stands between
-  (`double_read_early`; code for sm_80 has 6 and 14, docs/validation.md, section 8).
+  (`double_read_early`; code for sm_80 has 6 and 14, docs/validation.md, section 8);
+- a mark of register reuse on an instruction that the translation makes (not one of the
+  program's, kept as it is, on ordinary registers or without its cache hint, nor a selection)
+  names a register, which that instruction does not write and the very next instruction reads in
+  the same operand (pull request #23).
 Not checked: that an instruction comes late enough after one of the translation whose result it
 reads and that names no scoreboard (the translator's table of distances is taken on trust).
 
@@ -5473,6 +5477,9 @@ def main():
             # companions are made and used. Whether it is a plan the design allows (the pairs'
             # conditions, the states of the registers on every way, the places that are whole) is
             # another program's to say (qcheck.py), from the original function and this.
+            # (A destination's rows are in the same registers whatever the load: a product does
+            # not know which of the loads with its operand's destination it comes after. Whether
+            # those that reach it are of the role it takes them in is the plan's.)
             by_destination = {}
             for old, (role, destination, where, also, arrive, arrive_regs) in sorted(row_loads.items()):
                 if by_destination.setdefault(destination, where) != where:
