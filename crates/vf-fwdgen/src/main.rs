@@ -258,17 +258,37 @@ fn generate(args: &Args) -> Result<(), String> {
             (new, new_inc, diff, entries)
         } else {
             let new = synthesize_new_library(spec, &old);
+            let old_names: std::collections::BTreeSet<&str> =
+                old.exports.iter().map(|s| s.name.as_str()).collect();
             let entries: Vec<plan::Entry> = new
                 .exports
                 .iter()
-                .map(|sym| plan::Entry {
-                    name: sym.name.clone(),
-                    version: sym.version.clone(),
-                    action: plan::Action::Forward {
-                        target: sym.name.clone(),
-                    },
-                    adapted: None,
-                    note: None,
+                .map(|sym| {
+                    let target = if spec.key == "cudart" {
+                        match sym.name.as_str() {
+                            "cudaMemPrefetchAsync" if old_names.contains("cudaMemPrefetchAsync_v2") => {
+                                "cudaMemPrefetchAsync_v2".to_string()
+                            }
+                            "cudaMemPrefetchAsync_ptsz"
+                                if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") =>
+                            {
+                                "cudaMemPrefetchAsync_v2_ptsz".to_string()
+                            }
+                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => {
+                                "cudaMemAdvise_v2".to_string()
+                            }
+                            _ => sym.name.clone(),
+                        }
+                    } else {
+                        sym.name.clone()
+                    };
+                    plan::Entry {
+                        name: sym.name.clone(),
+                        version: sym.version.clone(),
+                        action: plan::Action::Forward { target },
+                        adapted: None,
+                        note: None,
+                    }
                 })
                 .collect();
             (new, include_dir(&args.old), None, entries)
