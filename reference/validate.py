@@ -61,7 +61,7 @@ down (rule HW). It is above the program's, and nothing else of the translation u
 taken among the registers that hold nothing: it then holds nothing of the program all along the
 held life (rule H1), and may hold another uniform predicate along other lives.
 
-Five things of the schedule are checked too, on the words of the result (nvdisasm does not print
+Seven things of the schedule are checked too, on the words of the result (nvdisasm does not print
 them), with the translator's tables only for what kind an instruction is and what it reads:
 - what an instruction of the original waited for, the first instruction of what it became waits
   for (a wait holds for everything after it: the compiler may put on one instruction the wait for
@@ -79,6 +79,11 @@ them), with the translator's tables only for what kind an instruction is and wha
 - a register that a memory instruction reads as data (what a store stores, what a shuffle
   exchanges) is not written by arithmetic after it, in straight-line code, before a barrier or a
   wait for a scoreboard that it or a later memory instruction names (`data_overwritten`).
+- a register or a predicate that an instruction writes when a scoreboard says (one that names a
+  scoreboard for its result: a load, a shuffle, an S2R) is not read or written after it, in
+  straight-line code, before a wait for that scoreboard, or for one that a later instruction of
+  the same unit names (`results_unwaited`), where either of the two instructions is the
+  translation's: two of the program kept as they are keep the compiler's schedule.
 - a result of double precision (what DADD, DMUL, DFMA or DSETP writes) is read, along every
   path that the code's own branches give (not through a register, a BSYNC or a return), no
   earlier than Volta's own code reads one, whether or not a scoreboard announces it and
@@ -2308,6 +2313,103 @@ def data_overwritten(mc, code):
             if y.kind.startswith('MIO'):
                 boards |= {(words[j] >> WRITE_BARRIER) & 7, (words[j] >> READ_BARRIER) & 7} - {7}
     return out, followed, complement
+
+
+def results_unwaited(mc, code, kept=frozenset()):
+    """What does not hold of the results that instructions announce on a scoreboard: (offset,
+    what) for each; how many such instructions were followed; how many writes of their registers
+    by an instruction of the same unit were let be; how many reads under another guard; and how
+    many reads or writes were not judged, the writer and the instruction both the program's own
+    kept as they are. `kept`: the offsets of such instructions in `code` (`same` in the map).
+
+    An instruction that names a scoreboard for its result (a load, a shuffle, an S2R, a
+    conversion, arithmetic on doubles) writes its registers when it is done, which the scoreboard
+    says, and not a number of cycles after it is issued: on a V100 a reader that does not wait for
+    the scoreboard reads what the register held before, and a write of the register may be
+    written over by the result that arrives after it (docs/translator.md, "Slow operations"). So:
+    from such an instruction on, in straight-line code, nothing reads or writes a register or a
+    predicate that it writes before a wait for that scoreboard, or for one that a later
+    instruction of the same unit (the same mnemonic, or arithmetic on doubles after arithmetic on
+    doubles) names for its result: such instructions write in the order issued, and native code
+    counts on it (in cuDNN's `cudnn_volta_int8x4` kernels, `I2F.S8 R92, R92` on scoreboard 0, then
+    `I2F.S8 R91, R91` on 1, and the `FFMA` that reads R92 waits for 1 and 4). A DEPBAR (a wait
+    until some of the scoreboard's instructions are done) ends the walk, as a branch does. This
+    is judged where the writer, or what reads or writes its register, is the translation's
+    (changed, added or rebuilt): two instructions of the program kept as they are keep the
+    compiler's schedule (what each waited for, the first instruction of what it became waits
+    for), which is not judged here, and the register is still followed past the reader (no
+    longer past such a write). NVIDIA's own code does not always hold to the rule: in the 418
+    native sm_70 cubins of PyTorch's last wheel for Volta (3,257,460 results followed), cub's
+    `DeviceScanKernel` has, twice, an `LDS.128` of R12 to R15 on scoreboard 0, then a `SHFL` on
+    scoreboard 2 that writes R14, with no wait for 0 between them. But:
+    - an instruction under the complement of the writer's guard, on the same predicate, which
+      nothing between them writes, runs in the lanes where the writer did not, and is let be;
+    - an instruction of the same unit writes after the writer, and may write its register again:
+      native code does (`LDS.U.128 R12, [R56+0x10]` then `LDS.U R13, [R56+0x54]`
+      in cuBLASLt, `DADD R8, R12, +INF` then `@!P1 DMUL R8, R4, R10` in Triton's libdevice), and
+      that register is no longer followed;
+    - where the writer is under a guard, a reader under no guard, or under another one, reads
+      the register in lanes where the writer did not run too, and what it computes may be used
+      in those lanes only (cuSPARSE: `@P0 LDS.U.64 R8, [R30]`, and the address of an `@!P0 LDG`
+      computed from R8 under no guard): that is not followed, and the reader is let be. A reader
+      under the writer's own guard, or any reader of a writer under no guard, runs where the
+      result is still to come.
+    (Until 2026-12-01 nothing looked at the readers of such a result: the control `unwaited` took
+    away the wait for the shuffles of a matrix load before the arithmetic that reads what they
+    bring, and was objected to at the default only because the shuffles read registers above the
+    program's late, and not at `VF_BORROW=8`, where those are borrowed.)"""
+    words = [int.from_bytes(code[i:i + 16], 'little') for i in range(0, len(code) - 15, 16)]
+    decoded = [mc.decode(70, w) for w in words]
+    unit = lambda d: 'double' if d.mnemonic in DOUBLE else d.mnemonic
+    out, followed, in_order, elsewhere, program = [], 0, 0, 0, 0
+    for k, d in enumerate(decoded):
+        board = (words[k] >> WRITE_BARRIER) & 7
+        if d is None or board == 7:
+            continue
+        written = {(letter, register) for letter, register in d.writes if letter == 'R' and register != 255 or letter == 'P' and register < 7}
+        if not written:
+            continue
+        followed += 1
+        guard = (d.ops.get('Pg', 7), bool(d.ops.get('Pg@not')))
+        if guard[0] == 7 or guard[0] in predicates_written(d):
+            guard = None
+        boards = 1 << board
+        for j in range(k + 1, len(words)):
+            y = decoded[j]
+            if y is None or ((words[j] >> WAIT) & 63) & boards or y.mnemonic == 'DEPBAR':
+                break
+            under = (y.ops.get('Pg', 7), bool(y.ops.get('Pg@not')))
+            read = written & {(letter, register) for letter, register, role in y.reads}
+            rewritten = written & set(y.writes)
+            if guard is not None and under == (guard[0], not guard[1]):
+                pass
+            elif read and (guard is None or under == guard) and 16 * k in kept and 16 * j in kept:
+                program += 1
+            elif read and (guard is None or under == guard):
+                letter, register = min(read)
+                out.append((16 * j, 'reads %s%d, which the instruction at 0x%x writes when scoreboard %d says, before a wait for that scoreboard'
+                            % (letter, register, 16 * k, board)))
+                break
+            elif read:
+                elsewhere += 1
+            elif rewritten and unit(y) == unit(d):
+                in_order += 1
+                written -= rewritten
+            elif rewritten and 16 * k in kept and 16 * j in kept:
+                program += 1
+                written -= rewritten
+            elif rewritten:
+                letter, register = min(rewritten)
+                out.append((16 * j, 'writes %s%d, which the instruction at 0x%x writes when scoreboard %d says, before a wait for that scoreboard'
+                            % (letter, register, 16 * k, board)))
+                break
+            if guard is not None and guard[0] in predicates_written(y):
+                guard = None
+            if not written or y.kind == 'BRU' and y.mnemonic not in ('BSSY', 'BMOV'):
+                break
+            if unit(y) == unit(d) and (words[j] >> WRITE_BARRIER) & 7 != 7:
+                boards |= 1 << ((words[j] >> WRITE_BARRIER) & 7)
+    return out, followed, in_order, elsewhere, program
 
 
 # What Volta's own code keeps between an instruction of double precision and a reader of its
@@ -5386,6 +5488,13 @@ def main():
         wrong, followed, complement = data_overwritten(mc, result_code)
         kinds['(schedule) registers that a memory instruction reads as data, followed to what writes them next'] += followed
         kinds['(schedule) writes of such a register under the complement of the guard of the store that reads it'] += complement
+        for at, what in wrong:
+            problems.append('%s+0x%x: %s: %s' % (name[:40], at, what, tb[at // 16]))
+        wrong, followed, in_order, elsewhere, program = results_unwaited(mc, result_code, {new70 for new70, old75, what in listing if what == 'same'})
+        kinds['(schedule) results announced on a scoreboard, followed to what next reads or writes their registers'] += followed
+        kinds['(schedule) such registers written again by an instruction of the same unit, in the order issued'] += in_order
+        kinds['(schedule) such registers read under another guard than the writer\'s, not followed'] += elsewhere
+        kinds['(schedule) such registers read or written again by an instruction of the program kept as it is, after one kept as it is: not judged'] += program
         for at, what in wrong:
             problems.append('%s+0x%x: %s: %s' % (name[:40], at, what, tb[at // 16]))
         wrong, looked = double_read_early(mc, result_code)
