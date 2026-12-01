@@ -16,7 +16,7 @@ Strata ships the CUDA runtime and cuBLAS with its engine. The host can run this 
 
 ## 2. VF
 
-Build VF 0.1.6 for the benchmark below. The build fetches its CUDA libraries into the checkout.
+Build VF 0.1.7 for the benchmark below. The build fetches its CUDA libraries into the checkout.
 
 ```sh
 sudo apt update && sudo apt install -y build-essential ca-certificates curl git python3 xz-utils
@@ -86,6 +86,8 @@ The engine then still says `every chunk runs 48 of 48 layers on the int8 kernels
 | 35,124 | 2,729 / 66.6 | 2,498 / 57.0 | 2,272 / 57.4 |
 
 With either setting, the replies to all nine requests (a short question, then the four prompts twice) were the native engine's text. With empty caches the first window took 32.0 s at the default settings and 32.1 s with each setting.
+
+An outside user met the same refused launch with engine 0.1.69, built with CUDA 13.0.2 and with CUDA 13.5, in a long generation and in the parking of a conversation; with `STRATA_I8_SM70=0`, on both builds, generations of 8,192 tokens and the parking of 8,279 tokens ran to the end, with no error 218, as the reporter measured ([issue #21](https://github.com/nbald/volta-forever/issues/21#issuecomment-7209303523)).
 
 That build also has kernels whose body is empty for every architecture, where its CUDA 12 build has sm_70 code: `q8_v70_kernel` (21 instances) and `gr_up_ts_kernel` and `gr_down_ts_kernel` (16). Launched, such a kernel does nothing and returns no error, so VF does not refuse it, and the engine's results would be wrong without a message. In these runs the engine never asked for any of them: VF compiles each kernel of these libraries when the engine first asks for it, and names it then at `VF_LOG_LEVEL=2` (or with `VF_TIMING=1`), and none of these was named, at the default settings up to the refused launch, and with either setting up to the prompt of 35,124 tokens. `VF_LOG_LEVEL=2` also says, for each image that it adapts, how many of its kernels have a body that is a trap and how many an empty one.
 

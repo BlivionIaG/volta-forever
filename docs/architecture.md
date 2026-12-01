@@ -418,6 +418,11 @@ build identity of the layer:
   given to the driver.
 - For images with machine code only, the **translation**: the whole replacement image, with
   what was found of its kernels.
+- For images whose PTX the layer adapts (a module, a library, an object of a device-linked
+  image), the **adapted image** (`.p`, compressed with LZ4), with what was found of its kernels:
+  a later run loads it without lowering the PTX again (since 0.1.7). An image above 1 GiB is not
+  kept, and an entry whose stored length its compressed stream cannot reach is refused before
+  anything is reserved for it.
 
 What a program sees does not change: the same kernels are refused at the same call
 with the same message, the same emulation warnings appear at the same moment.
@@ -428,7 +433,10 @@ own (created new, mode 0600) and renamed into place; a write that fails removes 
 temporary file, and the first use of the directory in a process removes those that writes
 left more than ten minutes before. Each file is opened without following links and must,
 as opened, be a regular file of the user. The default limit is 2 GB
-(`VF_PROXY_CACHE_MAX`).
+(`VF_PROXY_CACHE_MAX`): a cache over it is brought down to seven eighths of it, the files used
+longest ago first, and the directory is scanned at the first write of a process, then after 512
+writes, a sixteenth of the limit written (64 MiB at most), or writes that would pass the limit,
+not at every write.
 
 ### When modules go
 

@@ -85,7 +85,7 @@ Where the GPU scripts write:
 - `run.sh`: the test kernels, loaded as PTX and as machine code through the proxy (retargeting,
   translation, refusal, the cache, the second translation at launch, the CUDA runtime), give
   what the native sm_70 build of the same source, the host models or the reference vectors of
-  an RTX 5090 say. 241 cases (229 at 0.1.6, 200 at 0.1.5, 165 at 0.1.4), including nonconsecutive MMA fragments, a
+  an RTX 5090 say. 241 cases at 0.1.7 (229 at 0.1.6, 200 at 0.1.5, 165 at 0.1.4), including nonconsecutive MMA fragments, a
   partial warp reduction, a zero-filled asynchronous copy, sm_80 machine code translated, refused lookups
   (error 218 and a NULL handle, through a module, a library and the driver's linker), files of PTX,
   relocatable sm_75 machine code and a fat binary given to the driver's linker with `cuLinkAddFile`
@@ -285,8 +285,8 @@ Where the GPU scripts write:
   cubin is `PASS-PTX`.
 - `compare.sh`: the Rust translator and the Python reference give the same bytes, the same
   instruction map, the same `MAP.lives` and the same refusals for every cubin, sm_80 test
-  cubins included (at 0.1.6: 492 of 492, the 17 test cubins and PyTorch's 475; 491 of 491 at 0.1.4
-  and 0.1.5).
+  cubins included (at 0.1.7: 506 of 506, the 31 test cubins and PyTorch's 475; 492 of 492 at 0.1.6;
+  491 of 491 at 0.1.4 and 0.1.5).
 - `python3 -I reference/ampere_check.py DIR...` (not a step of the release check: it needs sm_80
   cubins, `vf extract FILE DIR 80`, and NVIDIA's disassembler): every distinct word of sm_80 code
   that the translator passes as it is reads the same to nvdisasm as sm_80 and as sm_75, and is of
@@ -298,8 +298,9 @@ Where the GPU scripts write:
   code: the validator does not read sm_80 code, `docs/validation.md`, section 8).
 - `controls.sh`: the validator objects to translations that are made wrong on purpose (the
   controls of `reference/controls.py`, each in a process of its own), in every cubin whose
-  translation a control changes but the cases looked at one by one (at 0.1.4: 113 controls, 110
-  objected to; `docs/validation.md`, section 3, says what the other three are).
+  translation a control changes but the cases looked at one by one (140 controls at 0.1.7; at
+  0.1.4: 113 controls, 110 objected to; `docs/validation.md`, section 3, says what the other three
+  are).
 - `heldout-validate.sh`: the same, on a corpus kept apart from the one the rules were found on.
 - `fuzz.py`: on damaged cubins, the two translators agree on what they make of every mutant.
 
@@ -803,7 +804,7 @@ No GPU needed.
 ### What the CI runs
 
 On every push and pull request, `.github/workflows/ci.yml` runs the formatting and lint
-checks and the unit tests (`cargo test`, 538 at 0.1.6, in an empty home of their own that they must
+checks and the unit tests (`cargo test`, 603 at 0.1.7 and 538 at 0.1.6, in an empty home of their own that they must
 leave empty: `tests/scripts/untouched-home.sh`); `scripts/build.sh`; `fit_api.sh`, `marker.sh`,
 `graph_fit.sh`, `lifecycle.sh`, `library_entries.py`, `readonly_tables.py`, `driver_capability.py`,
 `link_refusals.py`, `nccl_remedy.py`, `launch_guard.py`, `fault.py`, `driver_calls.py`, `guard_stress.sh`, `jitlink_fork.py`, `safe_mode.py`,

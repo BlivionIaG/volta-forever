@@ -6,7 +6,7 @@ where it is not from the build of this release. `docs/` says how each figure was
 `docs/validation.md` for what was compared with what, `docs/performance.md` for the timings,
 `docs/emulations.md` for what is computed in place of the instructions that a V100 lacks.
 
-## The limits of 0.1.6 to know first
+## The limits of 0.1.7 to know first
 
 - **Triton's `tl.dot` uses no tensor cores at the default capability, unless asked.** Told 7.5,
   which is what Triton is told by default in a program with PyTorch, Triton 3.8 multiplies with
@@ -32,8 +32,8 @@ where it is not from the build of this release. `docs/` says how each figure was
   sections 4, 6 and 8).
 - **The translation of sm_80 machine code is not independently validated**: the validator reads
   sm_75 code only ("Cubins for sm_80 and later", below; `docs/validation.md`, section 8). Told 8.0,
-  a kernel that only the sm_80 machine code of its image has is now given from that code,
-  translated, where its lookup failed in 0.1.5: compare its results; `VF_TOLD_CODE=0` makes the
+  a kernel that only the sm_80 machine code of its image has is given from that code, translated
+  (since 0.1.6; its lookup failed in 0.1.5): compare its results; `VF_TOLD_CODE=0` makes the
   lookup fail again ([The capability told with
   `VF_CAPABILITY`](#the-capability-told-with-vf_capability)).
 - **`VF_CAPABILITY_ALL=1` no longer reaches the libraries that ask for themselves.** It tells the
@@ -101,6 +101,16 @@ where it is not from the build of this release. `docs/` says how each figure was
   whose code runs from sm_75 machine code is told 7.5 by the driver: a program that reads both
   (vLLM does) gets two answers ([The capability told with
   `VF_CAPABILITY`](#the-capability-told-with-vf_capability)).
+- **A V100 beside a later GPU: each card gets its own code, measured on one machine.** In a process
+  with both, a library carries the program's code for the later card beside what the layer made for
+  the V100, and the driver gives each card its own; a process that sees later GPUs only is given
+  everything as the program gave it (until 0.1.7, a library's bare cubin or PTX text was replaced by
+  the V100's code for every card). One outside user ran it on a V100 beside an RTX 3090 and an RTX
+  2060: PyTorch on each card, and vLLM's tensor parallelism over the V100 and the 3090 in one
+  process tree; the project's machines have V100s only. In such a process libraries are loaded whole
+  (`VF_LAZY` does not apply to them), and a card of a later architecture than cuBLAS 12.9 has code
+  for is to be given a process of its own, without `vf` ([A V100 beside a later
+  GPU](#a-v100-beside-a-later-gpu)).
 
 ## Programs tested
 
@@ -240,6 +250,13 @@ table that points outside the file; two sections of code of the same name). In t
 more functions are refused than in PyTorch (10,665 of 70,975, `vf translate` of 0.1.3,
 2026-11-23); cuFFT's kernels for double
 precision are among them (relocations that the translator cannot carry with their instructions).
+Since then, 0.1.7 translates more of these functions, each count measured against the
+translator before its change (they are not added up here): with a direct call whose return
+address a `LEPC` before it reads, 1,751 at each of ten settings of the translator (17,510
+translations), in the 35 cubins of cuBLASLt 13.5 and cuDNN that make such calls (cuBLASLt's
+sgemm among them); with `UIMAD` of an immediate or with a carry in, 691 in 152 cubins, at the
+default; with `UFLO`, 102 at the default (78 of cuDNN, 16 of NPP, 7 of cuSPARSE, 1 of nvJPEG)
+(`CHANGELOG.md`, 0.1.7).
 The CUDA 13 libraries are not meant to be translated: the layer puts the CUDA 12.9 builds, which
 have code for Volta, behind their names (`INSTALL.md`).
 
@@ -501,15 +518,19 @@ to 3.3 (0.34 to 1.5); vLLM's mixture of experts at 0.42 to 14.9 TFLOPS in float1
 faster) and 0.23 to 6.4 in bfloat16 (7 to 43 times), its attention at 13.6 and 1.83 in float16
 and 5.2 and 1.07 in bfloat16 (2026-11-23, one session, through the launcher).
 
-**Blackwell's block-scaled products** (NVFP4, MXFP4): a matrix-vector product written with them
-runs at 2.7 times the time of a kernel written by hand for Volta (2026-11-18).
+**Blackwell's block-scaled products** (NVFP4, MXFP4): a matrix-vector product written with them runs
+at 2.7 times the time of a kernel written by hand for Volta (2026-11-18). Since 0.1.7 an NVFP4
+`m16n8k64` product repeated in a loop takes 0.61 times its time in 0.1.6, an MXFP4 one 0.93
+(`CHANGELOG.md`, 0.1.7); that matrix-vector product was not timed again.
 
-**The first run** of a program translates its machine code, rewrites its PTX and lets the
-driver compile it: seconds to a minute for the programs above, kept in a cache for the next
-runs (`INSTALL.md`). The translator's time grows faster than the size of a function: one unit
-of machine code of vLLM's compiled extension for mixtures of experts (5 MB, 224,000
-instructions in 36 functions; not among what the tests here make the layer translate) takes
-it more than seven minutes (2026-11-20).
+**The first run** of a program translates its machine code, rewrites its PTX and lets the driver
+compile it: seconds to a minute for the programs above, kept in a cache for the next runs
+(`INSTALL.md`). The translator's time grows faster than the size of a function: one unit of machine
+code of vLLM's compiled extension for mixtures of experts (5 MB, 224,000 instructions in 36
+functions; not among what the tests here make the layer translate) takes it more than seven minutes
+(2026-11-20). Since 0.1.7 the translation takes 0.4 to 0.5 times the time it took on one thread
+(PyTorch's 475 units: 106 s instead of 216), and a unit of 64 KiB of code or more with two functions
+or more is translated on up to 8 threads (`VF_THREADS`).
 
 ## Emulated instructions
 
@@ -527,10 +548,10 @@ runs emulated instructions is announced on standard error.
 | bf16 arithmetic and atomic additions | `fma`; a compare-and-swap loop | | |
 | `cp.async`, 256-bit loads | plain loads | | |
 
-The layer takes it that a program keeps the rows that `ldmatrix` reads at multiples of 16
-bytes, as the PTX manual requires. A program that does not stops with a misaligned-address
-fault (error 716); `VF_ALIGNED_ROWS=0` makes the layer test the addresses, with slower
-emulated kernels.
+The layer takes it that a program keeps the rows that `ldmatrix` reads at multiples of 16 bytes, as
+the PTX manual requires. A program that does not stops with a misaligned-address fault (error 716);
+`VF_ALIGNED_ROWS=0` makes the layer test the addresses that it cannot prove multiples of 16 from the
+code, with slower emulated kernels where it tests them.
 
 ## Triton's matrix products
 
@@ -1191,7 +1212,7 @@ Any use of several GPUs from PyTorch goes through NCCL: `torch.distributed` (a p
 
 **The CUDA 13 build (`nvidia-nccl-cu13` 2.30.7, measured).** Its code is PTX for sm_120 and machine code for sm_75 and later; the layer cannot translate that machine code (its relocatable objects carry relocations in code: 1,196 of 1,258 functions refused), so it adapts the PTX. Nearly every function of its collectives holds instructions of multicast memory (`multimem.*`: 7,896 in 373 functions), behind tests of flags that only its NVLink-SHARP transport sets: the step counters of its simple protocol, for one, are read with `multimem.ld_reduce` only on a connection made for multicast. The PTX manual leaves these instructions undefined without a multicast address, and a V100 cannot have one: the 580 driver answers 0 to `CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED` and 801 (`CUDA_ERROR_NOT_SUPPORTED`) to `cuMulticastGetGranularity` and `cuMulticastCreate`, without the layer and through it, and NCCL says `NVLS multicast support is not available`. Until 0.1.5 the layer refused every kernel that might reach such an instruction: 41 of the 53 kernels of NCCL's device-linked image, and 18 of its 82 kernels for symmetric memory; the first collective failed. Since 0.1.6, where the driver says that no GPU of the process can take part in multicast, each such instruction, and not its function, is replaced by a reported trap, and the kernels are given (`docs/emulations.md`, "What is refused"): none of the 53 is refused, and of the 82 only the 17 that copy with `cp.async.bulk` and wait on `mbarrier` transaction counts, which NCCL 2.30 chooses on sm_100 and later only, with `NCCL_SYM_TMA_ENABLE=1`, and goes on without (it ignores a lookup that fails). The kernels given so are said at the default level in one line for each image (how many, the forms, the first three names; each kernel from `VF_LOG_LEVEL=2`), and the report at exit counts them. Reached all the same, a reported trap stops the kernel with an assertion that the driver writes (``volta-forever:1: FUNCTION: block: [...], thread: [...] Assertion `FORM cannot run on this GPU: ...` failed.``), the program gets `CUDA_ERROR_ASSERT` (710), the layer's report of the fault names the kernel with what it was given with, and the context ends; in the one run that reached one on purpose (`tests/gpu/run.sh` with `VF_TEST_FAULTS=1`, case `reported-fault`), the GPU wrote one Xid 43 line, and the next process ran on it. Where a GPU of the process can take part in multicast (a later card beside the V100), where the driver cannot be asked, and with `VF_REPORTED_TRAPS=0`, those kernels are refused as before 0.1.6, and the first refusal of a kernel of NCCL's collectives says that the CUDA 12 build is the remedy. In the first two cases the line after the first of these refusals gives the driver's answer, which is otherwise said from `VF_LOG_LEVEL=2` only (a program without such a kernel hears nothing of multicast at the default level).
 
-What it costs. The adapted code is 248 MB of PTX (136 MB as NCCL gives it), which the driver compiles when NCCL loads it in each process: on the first start, about 15 minutes of one core in each process, all at once (two ranks: a run of 545 s cut off by its time limit, then 411 s more for one process; `ptxas` of CUDA 12.9 took 1,100 CPU-seconds for the same objects), and 20 to 23 s of the layer's adaptation in each process at every start (the layer's cache does not keep what it makes of the relocatable objects of a device-linked image). Before the driver compiles an image given with reported traps that has 16 MiB of PTX or more, the layer says so once in the process, at the default level: the image, how much PTX, that the first compilation can take many minutes and is then kept in the driver's cache, and, for kernels of NCCL's collectives, that NCCL's CUDA 12 build starts in seconds (`vf fetch --only libnccl`). The driver keeps the compiled code in its cache (`CUDA_CACHE_PATH`, by default `~/.nv/ComputeCache`): about 383 MB, which its default limit of 1 GiB holds (measured: with the limit unset, nothing of NCCL's was evicted when other code was compiled; with 256 MiB, 134 MB of it was). That cache is shared by all the code that the driver compiles, the oldest used first out, so where other programs fill it or a smaller limit is set, raise `CUDA_CACHE_MAXSIZE` (up to 4294967296) and keep `CUDA_CACHE_PATH` on a directory that lasts. With that cache, on two Tesla V100-SXM2-32GB over NVLink (P2P/CUMEM, driver 580.178.04, 2026-11-25), `tests/gpu/nccl.sh` of 24410aa (all-reduce of sums in five types and max and min in int32, broadcast, all-gather, reduce-scatter, reduce, send and receive, all-to-all, on 1 to 4,194,304 elements of small integers, every value equal to the CPU's) passed in 38 to 46 s with the CUDA 13 build and 10 to 11 s with the CUDA 12 build 2.32.6, in one job, alternated: an all-reduce of 64 MiB of float32 reached a bus bandwidth of 33.3 GB/s (median of 3 runs; 32.9 to 33.8) against 34.8 (34.7 to 35.5), one of 8 bytes took 77.8 µs against 80.9 (the two builds are not the same version of NCCL). Since then `tests/gpu/nccl.sh` compares floats exactly too (float64, float32, float16 and bfloat16, sums of values that every order adds exactly, max and min), and pins each of NCCL's algorithms and protocols in a pass of its own (Ring and Tree with Simple, LL and LL128; NCCL's lines say what ran): 388 cases passed with each build, in 83 s with the CUDA 13 build and 37 s with the CUDA 12 build, which ran the same algorithms and protocols. SGLang 0.5.23 with `--tp-size 2 --disable-custom-all-reduce` (its all-reduces through NCCL) and Qwen2.5-0.5B-Instruct in float16 was ready in 142 s with the CUDA 13 build and 109 s with the CUDA 12 build, and gave the CPU's greedy tokens (48 for each of 3 prompts, three times) in the same 0.14 to 0.20 s a request.
+What it costs. The adapted code is 248 MB of PTX (136 MB as NCCL gives it), which the driver compiles when NCCL loads it in each process: on the first start, about 15 minutes of one core in each process, all at once (two ranks: a run of 545 s cut off by its time limit, then 411 s more for one process; `ptxas` of CUDA 12.9 took 1,100 CPU-seconds for the same objects), and 20 to 23 s of the layer's adaptation in each process at every start (measured with 0.1.6, whose cache did not keep what it made of the relocatable objects of a device-linked image; since 0.1.7 the layer's cache keeps what it makes of each of them, and a start that takes them from there was not timed). Before the driver compiles an image given with reported traps that has 16 MiB of PTX or more, the layer says so once in the process, at the default level: the image, how much PTX, that the first compilation can take many minutes and is then kept in the driver's cache, and, for kernels of NCCL's collectives, that NCCL's CUDA 12 build starts in seconds (`vf fetch --only libnccl`). The driver keeps the compiled code in its cache (`CUDA_CACHE_PATH`, by default `~/.nv/ComputeCache`): about 383 MB, which its default limit of 1 GiB holds (measured: with the limit unset, nothing of NCCL's was evicted when other code was compiled; with 256 MiB, 134 MB of it was). That cache is shared by all the code that the driver compiles, the oldest used first out, so where other programs fill it or a smaller limit is set, raise `CUDA_CACHE_MAXSIZE` (up to 4294967296) and keep `CUDA_CACHE_PATH` on a directory that lasts. With that cache, on two Tesla V100-SXM2-32GB over NVLink (P2P/CUMEM, driver 580.178.04, 2026-11-25), `tests/gpu/nccl.sh` of 24410aa (all-reduce of sums in five types and max and min in int32, broadcast, all-gather, reduce-scatter, reduce, send and receive, all-to-all, on 1 to 4,194,304 elements of small integers, every value equal to the CPU's) passed in 38 to 46 s with the CUDA 13 build and 10 to 11 s with the CUDA 12 build 2.32.6, in one job, alternated: an all-reduce of 64 MiB of float32 reached a bus bandwidth of 33.3 GB/s (median of 3 runs; 32.9 to 33.8) against 34.8 (34.7 to 35.5), one of 8 bytes took 77.8 µs against 80.9 (the two builds are not the same version of NCCL). Since then `tests/gpu/nccl.sh` compares floats exactly too (float64, float32, float16 and bfloat16, sums of values that every order adds exactly, max and min), and pins each of NCCL's algorithms and protocols in a pass of its own (Ring and Tree with Simple, LL and LL128; NCCL's lines say what ran): 388 cases passed with each build, in 83 s with the CUDA 13 build and 37 s with the CUDA 12 build, which ran the same algorithms and protocols. SGLang 0.5.23 with `--tp-size 2 --disable-custom-all-reduce` (its all-reduces through NCCL) and Qwen2.5-0.5B-Instruct in float16 was ready in 142 s with the CUDA 13 build and 109 s with the CUDA 12 build, and gave the CPU's greedy tokens (48 for each of 3 prompts, three times) in the same 0.14 to 0.20 s a request.
 
 SGLang starts one process per GPU for tensor parallelism. A user tested two and four V100s with NCCL's CUDA 12 build mapped through VF; with the CUDA 13 build and VF 0.1.1 the first all-reduce failed, its kernels refused for the multicast instructions that their indirect calls could reach. Four ranks also needed the uniform-address translation merged in PR #1. [Issue #2 and reproduction](https://github.com/nbald/volta-forever/issues/2) · [Address translation change](https://github.com/nbald/volta-forever/pull/1)
 
@@ -1228,8 +1249,8 @@ on the later card first, and on the V100 later, is a process with both from its 
 
 - **A process that sees later GPUs only** (on a machine with a V100 and an RTX 3090, a process
   started with `CUDA_VISIBLE_DEVICES` naming the 3090): nothing is adapted. The driver is given
-  every module and library as the program gave it, and the layer's cache is not read. Until this
-  release the image of a library was adapted all the same: cuBLASLt 12.9 loads bare cubins for
+  every module and library as the program gave it, and the layer's cache is not read. Until 0.1.7
+  the image of a library was adapted all the same: cuBLASLt 12.9 loads bare cubins for
   sm_80 on an RTX 3090 (with `cuLibraryLoadData`), which were replaced by their translation for
   the V100, which that card cannot run, and its kernels that the layer does not translate were
   refused; a `torch.mm` in float16 failed with `CUBLAS_STATUS_INTERNAL_ERROR`
@@ -1262,8 +1283,8 @@ on the later card first, and on the V100 later, is a process with both from its 
   architecture of a kernel's machine code. The line that says what a library is told (`VF_LOG_LEVEL=2`) is
   said once that library is told of a V100, and names the V100s:
   `.../libcudart.so.13 is told compute capability 7.5 for GPU 0 (sm_70; the others of this process
-  are told their own): its code starts there`. A process without a V100 has no such line. Until this
-  release such a process said `libcudart.so.13 is told compute capability 7.5: its code starts
+  are told their own): its code starts there`. A process without a V100 has no such line. Until 0.1.7
+  such a process said `libcudart.so.13 is told compute capability 7.5: its code starts
   there` at the runtime's first question about its card, which was answered its own all the same
   (an RTX 3090 alone: PyTorch read (8, 6), and nothing was translated; issue #27). The line came
   from the proxy, which looked at the caller before it looked at the device; no answer was changed.
@@ -1285,8 +1306,8 @@ on the later card first, and on the V100 later, is a process with both from its 
   each card matched the CPU in every arrangement (the 3090 alone: largest error 0.031, where 0.1.6
   failed with 14 kernels refused; the V100 alone: 0.045; both in one process: 0.031 and 0.046; also
   with `VF_LAZY=0` and with `VF_PROXY_CACHE=0`). vLLM's own tensor parallelism on both cards, in one
-  process tree through `vf`, gave the same answers as one process per card at the same speed. This
-  release keeps the 3090's cubin beside the V100's translation instead (the same code for the 3090),
+  process tree through `vf`, gave the same answers as one process per card at the same speed. 0.1.7
+  keeps the 3090's cubin beside the V100's translation instead (the same code for the 3090),
   and the reporter ran it there too (`main` at 2cd5e9b, built from source; `docs/reports/`): their
   `torch.mm` was right on every card in all 15 rows (each card alone and both in three orders, by
   default, with `VF_LAZY=0` and with `VF_PROXY_CACHE=0`), with no kernel refused;
@@ -1326,9 +1347,9 @@ on the later card first, and on the V100 later, is a process with both from its 
   also ran until a bug of its own, on long prompts. The drivers after 580.196.07 were not tried.
 - Distributions other than Ubuntu 24.04 with a GPU, by the project. Outside reports have the
   release's installer, `vf doctor`, the build from source and `tests/gpu/run.sh` (its 200 cases of
-  0.1.5, both ways) on Rocky Linux 9.9 (glibc 2.34, the oldest that the layer takes), Ubuntu 26.04,
-  Debian 13 and Fedora 45, with driver 580.178.04, SELinux enforcing on Rocky Linux and Fedora
-  (`docs/reports/`).
+  0.1.5 and its 229 of 0.1.6, both ways) on Rocky Linux 9.9 (glibc 2.34, the oldest that the layer
+  takes), Ubuntu 26.04, Debian 13 and Fedora 45, with driver 580.178.04, SELinux enforcing on Rocky
+  Linux and Fedora (`docs/reports/`).
 - Ollama, by the project. An outside tester ran Ollama 0.40.4's stock CUDA 13 runner through the
   layer (told 7.5) against its stock CUDA 12 runner (sm_70), on four models: no kernel refused, no
   Xid line, each runner's text the same from one run to the next (`docs/reports/`; its speed:

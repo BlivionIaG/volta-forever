@@ -10,8 +10,8 @@ Run unmodified CUDA 13 applications on a Tesla V100 with a simple two-letter com
 
 > **A young project.** volta-forever runs the engines listed below and a large part of PyTorch,
 > but not every CUDA 13 program works out of the box yet: a kernel may be refused, a library may
-> need a CUDA 12 counterpart, a program may need a setting. Read [the limits of 0.1.6 to know
-> first](LIMITS.md#the-limits-of-016-to-know-first). The recommended way to get a program
+> need a CUDA 12 counterpart, a program may need a setting. Read [the limits of 0.1.7 to know
+> first](LIMITS.md#the-limits-of-017-to-know-first). The recommended way to get a program
 > running is to hand the job to your AI coding agent: point it at this repository, tell it which
 > program you want on your V100, and ask it to follow [AGENTS.md](AGENTS.md). When the layer
 > itself is what is missing, ask the agent to fix it here and to send a pull request: that is
@@ -35,7 +35,7 @@ Run unmodified CUDA 13 applications on a Tesla V100 with a simple two-letter com
 
 ## Quick start
 
-You need a Tesla V100, the NVIDIA R580 driver, Linux x86-64 with glibc 2.34 or later, and `curl`, `python3` and `xz`. Ubuntu 22.04+ and Debian 12+ meet the glibc requirement. The installer places `vf` in `~/.local/bin` and downloads NVIDIA’s CUDA 12.9.2 cuBLAS and nvJitLink.
+You need a Tesla V100, the NVIDIA R580 driver, Linux x86-64 with glibc 2.34 or later, and `curl`, `python3` and `xz`. Ubuntu 22.04+ and Debian 12+ meet the glibc requirement. Later GPUs may sit beside the V100: since 0.1.7 each card of a process gets its own code ([A V100 beside a later GPU](LIMITS.md#a-v100-beside-a-later-gpu)). The installer places `vf` in `~/.local/bin` and downloads NVIDIA’s CUDA 12.9.2 cuBLAS and nvJitLink.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nbald/volta-forever/main/install.sh | bash
@@ -57,7 +57,7 @@ Run `vf fetch --all` if the application needs more CUDA 12.9 libraries. PyTorch 
 
 ## How it works
 
-CUDA 13 applications ship kernels for GPUs newer than Volta. VF intercepts module loads, retargets supported PTX and translates supported Turing (`sm_75`) machine code to Volta (`sm_70`). The NVIDIA driver runs the resulting kernels on the V100. VF caches translations and routes libraries such as cuBLAS to their CUDA 12.9 implementations.
+CUDA 13 applications ship kernels for GPUs newer than Volta. VF intercepts module loads, retargets supported PTX and translates supported Turing (`sm_75`) machine code to Volta (`sm_70`). The NVIDIA driver runs the resulting kernels on the V100. VF caches what it translates and retargets, and routes libraries such as cuBLAS to their CUDA 12.9 implementations.
 
 CUDA 13 programs see capability 7.5 by default. Applications with native Volta kernels keep 7.0. `VF_CAPABILITY=8.0 vf ./my_program` tells an application 8.0, so that it takes its Ampere PTX, as the engine guides below do. An application whose kernels VF can only give from their `sm_75` machine code, such as PyTorch, or from their `sm_75` PTX, is still told 7.5, and VF says so. VF can emulate instructions used by BF16, FP8 and NVFP4 kernels. VF also uses PTX retained inside a cubin and translates selected `sm_80` machine code; that translation is not checked by the independent validator. When a kernel needs an unsupported instruction, VF reports the kernel name and the reason. [Architecture](docs/architecture.md) · [Instruction emulation](docs/emulations.md) · [Supported images and limits](LIMITS.md)
 
