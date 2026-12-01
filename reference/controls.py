@@ -168,6 +168,16 @@ these change nothing then):
     halfnoyield the first three steps of a half of a pair carry register-reuse marks on A and B
                 without the no-yield stall bit (bit 4 of usched): on Volta those bits then name a
                 batch (REQ_BAR) instead of register reuse
+    halfgroups  the halves of pairs that do not interfere with the first pair of a function (no
+                register that one writes is read or written by the other, as their steps name
+                them) say on another scoreboard than it, each group on one, and each half still
+                waits for SEQUENCE: main's rule (all halves on one scoreboard) must object, as it
+                did before the decoded checks of pull request #23, which do not
+    halfsource  in the ORIGINAL, the first product of a later pair of a function adds to what the
+                first product of its first pair wrote (its Rc made that one's Rd), and that program
+                is translated as it is; the halves of a pair whose first half reads what another
+                pair writes, and writes nothing that pair writes, say on another scoreboard and do
+                not wait for SEQUENCE: two halves that interfere only through a source register
 
 With companions (VF_COMPANIONS=1: address shuffles hoisted out of loops, docs/pairs.md section 12):
 
@@ -513,6 +523,50 @@ def complemented(mc, data, same, listing):
                     break
                 if between is None and not y.kind.startswith('MIO') and y.kind != 'BRU' and 'Pu' in y.c.operands and y.ops.get('Pu', 7) == 7:
                     between = j
+    return None
+
+
+SOURCED = []     # the products that halfsource put on another scoreboard, in the cubin at hand
+
+
+def sourced(mc, data, listing):
+    """The cubin `data` changed in the first function where the translation as it is (its map,
+    `listing`) makes halves of pairs of two pairs or more: the first product of a later pair (one
+    after both products of the first pair, before the other product of its own, which has the
+    same A and the other B of the pair), whose accumulators are apart from those of the first
+    pair and which adds to its own destination, is made to add to the destination of the first
+    product of the first pair (its Rc made that one's Rd). None when no function has one."""
+    at = collections.defaultdict(set)
+    for function, new, old, what in listing:
+        if what == 'half of a pair':
+            at[function].add(old)
+    four = lambda base: set(range(base, base + 4))
+    container = elf.Elf(data)
+    for s in container.sections:
+        if not s.name.startswith('.text.') or s.type != 1:
+            continue
+        products = []
+        for x in sorted(at[s.name[len('.text.'):]]):
+            d = mc.decode(75, int.from_bytes(s.data[x:x + 16], 'little'))
+            if d is not None and d.c.name == 'hmma_x8_' and all(o in d.ops for o in ('Rd', 'Ra', 'Rb', 'Rc')):
+                products.append((x, d))
+        if len(products) < 4:
+            continue
+        pair = lambda d: (d.ops['Ra'], d.ops['Rb'] >> 1)
+        x0, d0 = products[0]
+        first = [(x, d) for x, d in products if pair(d) == pair(d0)]
+        theirs = set().union(*(four(d.ops['Rd']) for x, d in first))
+        for x, d in products:
+            mate = [(y, e) for y, e in products if y > x and pair(e) == pair(d) and e.ops['Rb'] == d.ops['Rb'] ^ 1]
+            if (x <= max(y for y, e in first) or pair(d) == pair(d0) or not mate or d.ops['Rc'] != d.ops['Rd']
+                    or four(d.ops['Rd']) & theirs or four(mate[0][1].ops['Rd']) & theirs):
+                continue
+            c = d.c
+            for kind, fields, what in mc.d75.plan(c):
+                if kind == 'operand' and what == 'Rc':
+                    word = fields[0].put(int.from_bytes(s.data[x:x + 16], 'little'), d0.ops['Rd'])
+                    s.data = s.data[:x] + word.to_bytes(16, 'little') + s.data[x + 16:]
+                    return container.write()
     return None
 
 
@@ -1029,6 +1083,62 @@ def patched(control):
             item.word = (item.word & ~(16 << USCHED)) | (3 << reuse_shift)
         return new
 
+    def interfering(self):
+        """{site: the first site of its group} for the plan of this function: the products of
+        pairs joined when one writes a register that the other reads or writes, by the registers
+        that half_of_pair gives their steps (A, B and the accumulators each step reads, the
+        accumulators of both products it writes). Kept beside the plan it is for."""
+        q = self.q
+        kept = getattr(self, '_interfering', None)
+        if kept is not None and kept[0] is q:
+            return kept[1]
+        four = lambda base: set(range(base, base + 4)) if base is not None else set()
+        uses = {}
+        for k, site in q.sites.items():
+            wrote = four(site['x']) | four(site['y'])
+            a, b = self.half_row(site['ra'], site['a'], site['half']), self.half_row(site['rb'], site['p'], site['half'])
+            uses[k] = ({a, a + 1, b, b + 1} | (wrote if site['half'] else four(site['cx']) | four(site['cy'])), wrote)
+        first = {k: k for k in uses}
+        def root(k):
+            while first[k] != k:
+                k = first[k]
+            return k
+        for u in sorted(uses):
+            for v in sorted(uses):
+                if u < v and (uses[u][1] & uses[v][1] or uses[u][0] & uses[v][1] or uses[u][1] & uses[v][0]):
+                    ru, rv = root(u), root(v)
+                    first[max(ru, rv)] = min(ru, rv)
+        groups = {k: root(k) for k in uses}
+        self._interfering = (q, groups)
+        return groups
+
+    def moved(word_0, word_3, board):
+        """The first and last steps of a half that says on `board` when its result is there, and
+        waits for it on its first step."""
+        return word_0 | (1 << (WAIT + board)), (word_3 & ~(7 << WRITE_BARRIER)) | (board << WRITE_BARRIER)
+
+    def halfgroups(self, i, *args):
+        new = half_of_pair(self, i, *args)
+        groups = interfering(self)
+        if groups[i] != min(groups):
+            new[0].word, new[3].word = moved(new[0].word, new[3].word, 2)
+        return new
+
+    def halfsource(self, i, d, wait):
+        new = half_of_pair(self, i, d, wait)
+        four = lambda base: set(range(base, base + 4)) if base is not None else set()
+        sites = self.q.sites
+        half_0 = i if sites[i]['half'] == 0 else sites[i]['partner']
+        mine = four(sites[half_0]['x']) | four(sites[half_0]['y'])
+        reads = four(sites[half_0]['cx']) | four(sites[half_0]['cy'])
+        if any(reads & (four(s['x']) | four(s['y'])) and not mine & (four(s['x']) | four(s['y']))
+               for k, s in sites.items() if k not in (half_0, sites[half_0]['partner'])):
+            new[0].word, new[3].word = moved(new[0].word, new[3].word, 2)
+            if not wait & (1 << (WAIT + translate.SEQUENCE)):
+                new[0].word &= ~(1 << (WAIT + translate.SEQUENCE))
+            SOURCED.append(i)
+        return new
+
     def compnotsettled(self, i, plan):
         new = accompanied(self, i, plan)
         if new:
@@ -1258,6 +1368,8 @@ def patched(control):
         'halfnoarrive': {'half_of_pair': halfnoarrive},
         'halfreuse': {'half_of_pair': halfreuse},
         'halfnoyield': {'half_of_pair': halfnoyield},
+        'halfgroups': {'half_of_pair': halfgroups},
+        'halfsource': {'half_of_pair': halfsource},
         'compnotsettled': {'accompanied': compnotsettled},
         'compbadlane': {'accompanied': compbadlane},
         'compdrop': {'accompanied': compdrop},
@@ -1713,7 +1825,7 @@ LEPC_CONTROLS = ['lepc_not_adjacent', 'lepc_register_changed', 'lepc_upper_unsee
 CONTROLS += LEPC_CONTROLS
 # (Those of pairs of products on whole rows: only when the translator makes them, not with VF_PAIRS=0.)
 PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk', 'inplace', 'stepfast', 'unsettled', 'unsynced', 'unpermuted', 'unconverted', 'notalso',
-                 'halfsplit', 'halfnoarrive', 'halfreuse', 'halfnoyield']
+                 'halfsplit', 'halfnoarrive', 'halfreuse', 'halfnoyield', 'halfgroups', 'halfsource']
 CONTROLS += PAIR_CONTROLS
 # (Those of companions: only when VF_PAIRS!=0 and VF_COMPANIONS=1.)
 COMPANION_CONTROLS = ['compnotsettled', 'compbadlane', 'compdrop', 'compnonwhole']
@@ -2084,6 +2196,11 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         source = complemented(mc, source, control == 'complement_same', untouched[(path, 'rest')]['listing'])
         if source is None:
             return None, ''
+    if control == 'halfsource':
+        source = sourced(mc, source, untouched[(path, 'rest')]['listing'])
+        if source is None:
+            return None, ''
+        SOURCED.clear()
     try:
         listing, lives = [], []
         out, report = translate.translate(source, mc, listing, lives)
@@ -2093,6 +2210,8 @@ def run(mc, control, path, out_dir, untouched, validated=True):
             setattr(Function, name, original)
         for name, original in borrow_saved.items():
             setattr(Borrowed, name, original)
+    if control == 'halfsource' and not SOURCED:
+        return None, ''                     # (the program changed, and no half put on another scoreboard)
     if control == 'as it is':
         untouched[path] = out
         untouched[(path, 'rest')] = {'listing': list(listing), 'lives': [frozen(row) for row in lives], 'report': dict(report)}
@@ -2157,7 +2276,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         out = container.write()
         if out == untouched[path]:
             return None, ''
-    elif control in ('named', 'complement_rewritten', 'complement_same'):
+    elif control in ('named', 'complement_rewritten', 'complement_same', 'halfsource'):
         # The check is given the original that was translated: the one with the relocation, or the
         # instruction, changed.
         given = os.path.join(out_dir, 'original.' + os.path.basename(path))
