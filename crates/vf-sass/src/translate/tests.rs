@@ -2400,6 +2400,67 @@ fn unmodified_triton_dot_reads_lane_at_level_3() {
     }
 }
 
+/// A Triton kernel of `tests/gpu/triton_corpus.py` as Triton made it: `k_sort` of the case
+/// `sort-topk-i32-d0-2x1024w8` (`tl.topk` of two rows of 1,024 int32, 8 warps), compiled for
+/// sm_75 by Triton 3.8 with `TRITON_DISABLE_LINE_INFO=1` (`tests/kernels/translate/README.md`). At
+/// `VF_BORROW=3` its matrix load is translated at level 3, and the register that its sequence
+/// takes for the lane (the one whose bits above the second and two lowest choose the group and the
+/// row) is last written, before it, by an `S2R` of `SR_LANEID`: read from the code, not from the
+/// map. The first head of pull request #16 left that `S2R` out here, and the sequence took for the
+/// lane the address that `LEA R8, P1, R0, c[0x0][0x168], 0x2` had just written into R8.
+#[test]
+fn triton_sort_reads_the_lane_where_its_matrix_load_takes_it() {
+    use crate::generated::fields::OP_SRA;
+    let original = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/kernels/translate/triton_sort_topk.sm_75.cubin"
+    ));
+    let opts = Options {
+        borrow: 3,
+        ..Options::default()
+    };
+    let result = translate_with_options(original, true, &opts).unwrap();
+    assert!(result.report.iter().all(|f| f.refused.is_none()), "{:?}", result.report);
+    let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let code = &elf.sections[elf.section(".text.k_sort").unwrap()].data;
+    let mut dec70 = Decoder::new(70);
+    let words: Vec<_> = code
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|w| dec70.decode(u128::from_le_bytes(*w)).unwrap())
+        .collect();
+    // The first instruction of each matrix load's sequence: `SHF.R.U32.HI group, RZ, 0x2, lane`.
+    let mut loads = std::collections::BTreeMap::new();
+    for (name, new, old, what) in result.map.unwrap() {
+        if name == "k_sort" && what == "group" {
+            loads.entry(old).or_insert(new as usize / 16);
+        }
+    }
+    assert!(!loads.is_empty());
+    for (old, at) in loads {
+        let shf = &words[at];
+        assert_eq!(shf.mnemonic, "SHF");
+        let lane = shf
+            .reads
+            .iter()
+            .find(|&&(l, r, _)| l == LETTER_R && r != 255)
+            .unwrap()
+            .1;
+        let writer = (0..at)
+            .rev()
+            .find(|&k| words[k].writes.iter().any(|&(l, r)| l == LETTER_R && r == lane))
+            .unwrap();
+        let w = &words[writer];
+        assert!(
+            w.mnemonic == "S2R" && w.op_or(OP_SRA, 255) == 0,
+            "R{lane}, taken for the lane by the matrix load from 0x{old:x}, is last written by {} at 0x{:x}",
+            w.mnemonic,
+            16 * writer
+        );
+    }
+}
+
 /// `UFLO` (`uflo__URURUR_URURUR` and `uflo__URuIUR_URuIR`, `UDP` on Turing) translates to Volta
 /// `FLO` (`MIO_FAST` on Volta): because `UFLO` had no write scoreboard on `sm_75`, every borrow
 /// mode (`0`, `1`, `8`) announces `WRITE_BARRIER = ARRIVES`, keeps `READ_BARRIER = 5` (distinct

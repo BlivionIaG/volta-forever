@@ -2348,6 +2348,143 @@ def code_successors(mc, words, decoded):
     return out
 
 
+LANE_READ = re.compile(r'S2R (R\d+), SR_LANEID$')
+
+
+def lane_not_held(mc, code, texts, tables, starts, uses):
+    """Where a register that a matrix sequence of the translation takes for the lane of the thread
+    may hold something else there: [(offset of the use, register, why)], by reaching definitions
+    of the validator's own on the translation (its words and nvdisasm's text of them), whatever
+    the map says. `uses`: [(register number, offset in the result)].
+
+    A register holds the lane before an instruction when, on every way from the entry of the
+    function to it, the last instruction that writes it is an `S2R` of `SR_LANEID` into it under
+    no guard (under a guard it leaves what the register held in the threads where the guard does
+    not hold). The ways: the next instruction (but after a branch, jump, exit or return under no
+    guard), the targets of branches and of the instructions that name a place in the code (as
+    `flow` has them), a branch through a register to the places `tables` lists ({offset in the
+    result: [offsets]}) or, without a list, to any of `starts` (where an instruction of the
+    original begins). A call within the code leads to its callee, and to the instruction after it
+    with everything written that anything its callee reaches writes; a call elsewhere (`CALL.ABS`,
+    or to a place outside the code) writes every register. An instruction that the descriptions
+    do not read writes every register."""
+    n = len(texts)
+    everything = (1 << 256) - 1
+    bodies = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in texts]
+    kill, gen = [0] * n, [0] * n
+    for k in range(n):
+        d = mc.decode(70, int.from_bytes(code[16 * k:16 * k + 16], 'little'))
+        if d is None:
+            kill[k] = everything
+            continue
+        for letter, register in d.writes:
+            if letter == 'R' and register != 255:
+                kill[k] |= 1 << register
+        m = LANE_READ.match(bodies[k])
+        if m:
+            bit = 1 << int(m.group(1)[1:])
+            if (texts[k] or '').startswith('@'):
+                kill[k] &= ~bit
+            else:
+                gen[k] = bit
+    succ, calls, anywhere = [[] for _ in range(n)], {}, []
+    for k, body in enumerate(bodies):
+        at = 16 * k
+        if body.startswith('CALL'):
+            m = HEX.search(body)
+            target = int(m.group(0), 16) if body.startswith('CALL.REL') and m else None
+            calls[k] = target // 16 if target is not None and target % 16 == 0 and 0 <= target < 16 * n else None
+            if calls[k] is not None:
+                succ[k].append((calls[k], False))
+            if k + 1 < n:
+                succ[k].append((k + 1, True))
+            continue
+        always = not (texts[k] or '').startswith('@') and (re.match(r'(BRA|JMP) 0x', body) or body.startswith(('EXIT', 'RET', 'BRX', 'JMX')))
+        always = always and not SECOND_PREDICATE.match(body)
+        if not always and k + 1 < n:
+            succ[k].append((k + 1, False))
+        if body.startswith(('BRX', 'JMX')):
+            if at in tables:
+                succ[k] += [(t // 16, False) for t in tables[at] if 0 <= t < 16 * n]
+            else:
+                anywhere.append(k)
+        elif body.startswith('RET'):
+            pass                        # (what follows a call is reached through the call)
+        elif body.startswith(JUMPS):
+            m = HEX.search(body)
+            if m and int(m.group(0), 16) < 16 * n:
+                succ[k].append((int(m.group(0), 16) // 16, False))
+    for k in anywhere:
+        succ[k] += [(s // 16, False) for s in sorted(starts) if 0 <= s < 16 * n]
+    # What a call writes: everything that its callee reaches writes (not past a return).
+    written, of_callee = {}, {}
+    for k, callee in calls.items():
+        if callee is None:
+            written[k] = (everything, None)
+            continue
+        if callee not in of_callee:
+            seen, todo, mask = set(), [callee], 0
+            while todo:
+                j = todo.pop()
+                if j in seen:
+                    continue
+                seen.add(j)
+                mask |= kill[j] | (everything if calls.get(j, 0) is None else 0)
+                todo += [s for s, _ in succ[j]]
+            of_callee[callee] = (mask, seen)
+        written[k] = of_callee[callee]
+    # Forward: the registers that hold the lane before each instruction on every way to it.
+    held = [everything] * n
+    held[0], todo, reached = 0, [0], {0}
+    while todo:
+        k = todo.pop()
+        out = (held[k] & ~kill[k]) | gen[k]
+        for s, back in succ[k]:
+            value = out & ~written[k][0] if back else out
+            if (held[s] & value) != held[s] or s not in reached:
+                held[s] &= value
+                reached.add(s)
+                todo.append(s)
+    preds = [[] for _ in range(n)]
+    for k in range(n):
+        for s, back in succ[k]:
+            preds[s].append((k, back))
+
+    def why(register, use):
+        # Back from the use along the ways that do not bring the lane, to what writes something
+        # else there (the nearest), or to the entry.
+        bit, todo, seen = 1 << register, [use], {use}
+        while todo:
+            j = todo.pop(0)
+            if j == 0:
+                return 'on a way from the entry of the function, nothing reads the lane into it'
+            for p, back in preds[j]:
+                if p not in reached:
+                    continue
+                out = (held[p] & ~kill[p]) | gen[p]
+                if back:
+                    if written[p][0] & bit:
+                        by = sorted(x for x in (written[p][1] or ()) if kill[x] & bit)
+                        return 'on a way to it, the call at 0x%x writes it%s' % (
+                            16 * p, ' (at 0x%x: %s)' % (16 * by[0], texts[by[0]]) if by else ' (what it calls is not in this code)')
+                    out &= ~written[p][0]
+                if out & bit:
+                    continue
+                if kill[p] & bit and not gen[p] & bit:
+                    return 'on a way to it, it is written last at 0x%x by %s' % (16 * p, texts[p])
+                if p not in seen:
+                    seen.add(p)
+                    todo.append(p)
+        return 'on a way to it, it holds something else'
+
+    out = []
+    for register, at in uses:
+        k = at // 16
+        if 0 <= k < n and not held[k] >> register & 1:
+            out.append((at, register, why(register, k)))
+    return out
+
+
 def double_read_early(mc, code):
     """What does not hold of the readers of results of double precision: (offset, what) for each,
     and how many readers were looked at. From each DADD, DMUL, DFMA or DSETP, along every path
@@ -3726,6 +3863,9 @@ def main():
                     section[:30], at, name[:40], offset, ta[offset // 16] if offset // 16 < len(ta) else 'outside the code'))
         numbers, became = {}, {}        # MOVs of a number that changed; where each instruction itself now is
         lane, scratch = None, set()     # the register of the lane; the registers that matrix sequences compute into
+        # Where the sequences read a register as the lane: [(register number, offset in the
+        # result, offset in the original, what)], each followed to what wrote it (`lane_not_held`).
+        lane_uses = []
         # What the function keeps of the lane: {name of `KEPT`: register}; and the products that
         # gathered the elements of B, in order: (old offset, register of B, the registers they
         # were gathered into, the offset in the result of the last shuffle that gathers).
@@ -3846,6 +3986,20 @@ def main():
                 # below.)
                 mine = [new for new, w in parts if w == 'kept']
                 said = [tb[new // 16] or '' for new in mine]
+                # (The lane they read, for `lane_not_held`: the register read as the lane by the
+                # recipe, or by the first of them, when no lane was read before them.)
+                reads_lane = lane
+                if reads_lane is None:
+                    found = {}
+                    if unify(KEPT, said[:len(KEPT)], found) is None:
+                        reads_lane = found['lane']
+                    else:
+                        reads_lane = next((r for r in REG.findall(said[0])[1:] if r.startswith('R') and r != 'RZ'), None) if said else None
+                for k, line in enumerate(said):
+                    if reads_lane in REG.findall(line)[1:]:
+                        lane_uses.append((int(reads_lane[1:]), mine[k], old, 'kept'))
+                    if REG.findall(line)[:1] == [reads_lane]:
+                        break
                 bound = {'lane': lane} if lane else {}
                 contiguous = lane is not None and old == 0 and mine == list(range(16, 16 + 16 * len(mine), 16)) and len(parts) > len(mine)
                 # First the four of the products done one by one, when the function has such
@@ -4306,8 +4460,17 @@ def main():
                         if un in mem_standins:
                             given[m_ur.group(1)] = mem_standins[un]
                 bound = dict(given)
-                known = effective_lane is not None and (load or lanes_kept is not None)
+                # (With no lane read for it, the register that its instructions take for the lane:
+                # whether it holds the lane there is `lane_not_held`'s, below. Until 2026-11-30 the
+                # lane was the one the map has read, and nothing looked at what the register held:
+                # a sequence whose lane the translator did not read was objected to only as not
+                # the sequence, and one that read it and then lost it, not at all.)
+                known = load or lanes_kept is not None
                 at = 0 if want is None or not known else unify(want, [unreused(g) for g in got], bound)
+                if at is None and 'lane' in bound:
+                    given['lane'] = bound['lane']
+                    lane_uses += [(int(bound['lane'][1:]), parts[k][0], old, 'matrix load' if load else 'matrix product')
+                                  for k, template in enumerate(want) if '{lane}' in template]
                 if at is not None:
                     say(parts[min(at, len(parts) - 1)][0], old, 'matrix load' if load else 'matrix product', 'not the sequence that stands for it (instruction %d of it)' % at)
                 else:
@@ -4561,8 +4724,12 @@ def main():
                 effective_lane = per_inst_lane or lane
                 given_l3 = {'lane': effective_lane} if effective_lane else {}
                 bound = dict(given_l3)
-                known = effective_lane is not None
-                at = 0 if want is None or not known else unify(want, [unreused(g) for g in got], bound)
+                # (The lane: as for a matrix load, above.)
+                at = 0 if want is None else unify(want, [unreused(g) for g in got], bound)
+                if at is None and 'lane' in bound:
+                    given_l3['lane'] = bound['lane']
+                    lane_uses += [(int(bound['lane'][1:]), parts[k][0], old, 'matrix product (level 3)')
+                                  for k, template in enumerate(want) if '{lane}' in template]
                 if at is not None:
                     say(parts[min(at, len(parts) - 1)][0], old, 'matrix product (level 3)', 'not the sequence that stands for it (instruction %d of it)' % at)
                 else:
@@ -4607,6 +4774,26 @@ def main():
                     kinds['(schedule) instructions of matrix sequences'] += len(words)
             else:
                 say(new, old, ' + '.join(whats), 'not a way of rewriting that this checks')
+        # Wherever a sequence takes a register for the lane of the thread (the register whose
+        # bits above the second and two lowest choose the group of a matrix load and the row in
+        # it, and those that a product's values of the lane are made of), that register holds
+        # the lane there on every way to it: by the validator's own reaching definitions on the
+        # translation, not by what the map says. Once for each instruction of the original.
+        if lane_uses:
+            starts = set(new_of.values())
+            tables_now = {}
+            for at, targets in tables.get(name, {}).items():
+                for new, _ in by_origin.get(at, ()):
+                    if bodies70[new // 16].startswith(('BRX', 'JMX')):
+                        tables_now[new] = [new_of[t] for t in targets if t in new_of]
+            where_of = {(r, at): (old, what) for r, at, old, what in lane_uses}
+            told = set()
+            for at, r, why in lane_not_held(mc, result_code, tb, tables_now, starts, [(r, at) for r, at, _, _ in lane_uses]):
+                old, what = where_of[(r, at)]
+                if old not in told:
+                    told.add(old)
+                    say(at, old, what, 'takes R%d for the lane of the thread, and R%d may hold something else there: %s' % (r, r, why))
+            kinds['(matrix) registers taken for the lane, followed to what wrote them'] += len(lane_uses)
         # A call through a register is told where to return by the place of a LEPC plus the
         # difference of two numbers (IADD3 on the three): the place it returns to must be where
         # the instruction it returned to now is, whatever the two numbers are.

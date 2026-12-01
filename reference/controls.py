@@ -59,6 +59,11 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
     unguarded   the loads that stand for a matrix load under a guard have no guard
     lanes       in the sequence that stands for a matrix load or product, a value is taken from
                 another lane, or another part of the lane's number
+    lane_unread the lane is not read: every S2R of SR_LANEID that the translator puts in for
+                matrix sequences (at the entry below level 3, at the instruction at level 3) is
+                left out, with its line of the map, at every attempt: the sequences take for the
+                lane what their register holds (the first head of pull request #16 did so at
+                VF_BORROW=3 in 37 Triton functions)
     unwaited    in such a sequence, what reads the result of shuffles does not wait for them
     unordered   where a store before a matrix load reads, as nothing orders it, a destination
                 that the sequence writes with arithmetic first: the lanes of the rows of a plain
@@ -1009,6 +1014,31 @@ def patched(control):
         given.arguments['place'], given.arguments['free'] = place, free
         return translate_orig(*given.args, **given.kwargs)
 
+    def lane_unread(*args, **kwargs):
+        # (When `translate` has made what each instruction becomes and goes on to the return
+        # addresses: the S2Rs of the lane are taken out there, what each waited for given to the
+        # instruction after it, so that the map, the schedule and the offsets are made without
+        # them. At every call, so at every attempt of the translator at a function.)
+        given = translate_parameters.bind(*args, **kwargs)
+        self = given.arguments['self']
+
+        def unread():
+            for k in reversed(range(len(self.items))):
+                lane = self.items[k]
+                if lane.what == 'lane':
+                    if k + 1 < len(self.items):
+                        after = self.items[k + 1]
+                        after.word |= lane.word & (63 << WAIT)
+                        after.also = list(after.also) + list(lane.also)
+                        after.first = after.first or (lane.first and after.origin == lane.origin)
+                    del self.items[k]
+            return return_addresses(self)
+        self.return_addresses = unread
+        try:
+            return translate_orig(*given.args, **given.kwargs)
+        finally:
+            del self.return_addresses
+
     def unpaired_from_memory(self, i, d):
         items = from_memory(self, i, d)
         if d.c.name in self.mc.rule_of and self.borrow and self.borrow.slots:
@@ -1123,6 +1153,7 @@ def patched(control):
         'pool_in_home_unsaid': {},
         'unpaired': {'translate': unpaired_translate, 'from_memory': unpaired_from_memory},
         'misruled': {'one': misruled_one},
+        'lane_unread': {'translate': lane_unread},
     }
     # ---- level 3 controls (the frame) ----
     from_memory, to_memory = Function.from_memory, Function.to_memory
@@ -1542,7 +1573,7 @@ def patched(control):
     return all_controls[control]
 
 
-CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule_nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'undrained', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule_nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'undrained', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by

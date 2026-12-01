@@ -143,6 +143,32 @@
   levels of borrowing; `tests/gpu/run.sh` (`translated-uflo-imm`, by default and at `VF_BORROW=8`:
   241 cases) runs it against the native sm_70 build and what the CPU computes, as the kernels of
   `k_uflo.cu` that the compiler makes now are too.
+- Validator: wherever a matrix sequence takes a register for the lane of the thread (the register
+  whose bits above the second and two lowest choose the group and the row of a matrix load, and
+  the one a product's values of the lane are made of: read once at the entry below level 3, with
+  what is kept of it there for products and for pairs on whole rows, or read at the instruction at
+  level 3), that register must hold the lane there on every way to it, by reaching definitions of
+  the validator's own on the translation: on every way from the entry of the function, its last
+  writer is an `S2R` of `SR_LANEID` under no guard (a call writes what its callee reaches). Why:
+  the lane was the register that the map's `lane` line read, and what it held from there to the
+  sequence was not followed. The first head of pull request #16 left out that `S2R` at
+  `VF_BORROW=3` in 37 Triton functions, whose sequences then took an address for the lane, on every
+  path; the validator objected to them only through the missing line of the map ("not the
+  sequence that stands for it"), and the run that reported 0 problems had validated the reference
+  translator's own translations, which were right. Each of the 37 is objected to now by the
+  register and what wrote it last (in `k_sort`: R8, written by `LEA R8, P1, R0, c[0x0][0x168],
+  0x2`). On `main`'s translations of every cubin whose translation has a matrix sequence (PyTorch's
+  475, Triton's 8,216, the 2,283 distinct ones of the held-out corpus) at the default and at
+  `VF_BORROW` 1, 3 and 8, 4,481 translations, 687,422 registers taken for the lane: 0 problems.
+  Control `lane_unread` (every such `S2R` left out, with its line of the map): default 14 of 14,
+  `VF_BORROW=8` 10 of 10.
+- `tests/kernels/translate/triton_sort_topk.sm_75.cubin`: one of those 37 functions, `k_sort` of
+  `tests/gpu/triton_corpus.py` (`tl.topk` of two rows of 1,024 int32), compiled again without line
+  info, its code byte for byte the corpus's (`tests/kernels/translate/README.md` says how). The unit
+  test `triton_sort_reads_the_lane_where_its_matrix_load_takes_it` of `vf-sass` follows, at
+  `VF_BORROW=3`, the register that its matrix load takes for the lane back to its last writer, an
+  `S2R` of `SR_LANEID`; on the pull request's first head it fails (R8, written by the `LEA`).
+  `tests/sass/controls.sh` takes the file in its default list.
 
 ## 0.1.6 (2026-11-25)
 

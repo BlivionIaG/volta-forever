@@ -28,7 +28,7 @@ translator at their defaults; what ran on a GPU ran on one Tesla V100-SXM2-32GB 
 
 ## 2. The independent validator
 
-`reference/validate.py` (5,100 lines of Python) reads an sm_75 cubin, its translation, and the
+`reference/validate.py` (5,800 lines of Python) reads an sm_75 cubin, its translation, and the
 map of the translation: for each instruction of the result, which instruction of the original it
 comes from and what was done to it. It was written to check a translation whichever translator
 made it. The map is the translator's own, so it is checked first, and so is everything else that
@@ -107,6 +107,31 @@ its start. At level 3 (section 5 of `docs/translator.md`) a sequence takes regis
 program that are free at its instruction, as the pool does at others: those are checked
 instruction by instruction with every borrowed register, not for the whole function (until
 2026-11-23 a function with such matrix loads and no product was objected to for that alone).
+
+**The lane.** Wherever a sequence takes a register for the lane of the thread, that register
+holds the lane there on every way to it. Which register: the one that the sequence's own
+instructions read in the lane's place of its recipe (for a matrix load, the register whose bits
+above the second and whose two lowest choose the group and the row, `SHF.R.U32.HI group, RZ, 0x2,
+lane` and `LOP3.LUT part, lane, 0x3, RZ, 0xc0, !PT`; for a product, the one its values of the lane
+are made of), at every level: the lane read once at the entry below level 3, with the values kept
+of it there (those of products, and those that pairs on whole rows and their companions go by),
+and the lane read at the instruction at level 3. What it holds: by reaching definitions of the
+validator's own on the translation (its words and nvdisasm's text, not the map), the last
+instruction that writes the register on every way from the entry of the function is an `S2R` of
+`SR_LANEID` into it under no guard (under a guard it leaves the register as it was in the other
+threads). A call writes whatever its callee writes, anything that the callee reaches; a call
+elsewhere, or through a register, writes every register; a branch through a register with no
+table of its targets may go to where any instruction of the original begins. The objection names
+the register, the instruction, and what wrote the register last on a way to it (or the entry of
+the function, where nothing read the lane). (Until 2026-11-30 the lane was the register that the
+map's `lane` line read, and what it held from there to the sequence was not followed. The first
+head of pull request #16 left out at `VF_BORROW=3` the `S2R` before the matrix load of 37 Triton
+functions, in cubins of `k_sort`, `k_reduce`, `k_mm` and `k_mem`: their sequences took for the lane
+what the register held, in `k_sort` the low word of an address that `LEA R8, P1, R0,
+c[0x0][0x168], 0x2` had just written. The validator objected to each only because the map had no
+`lane` line there ("not the sequence that stands for it"); the run that reported 0 problems had
+validated the reference translator's own translations, which were right. Each of the 37 is now
+objected to by the register and what wrote it; control `lane_unread`, section 3.)
 
 **Kept values.** A product may take the elements of its B operand from the registers where an
 earlier product gathered them. Then that product must be the last that gathered, from the same
@@ -381,7 +406,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 129
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 130
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -445,7 +470,7 @@ many cubins the control changed the translation and in how many of those the val
 (`summary.tsv` of the run has the first objection to each, which is not always the one the
 control was written for: a fault often breaks more than one rule.)
 
-**The map, predicates, waits, matrix sequences (35)**
+**The map, predicates, waits, matrix sequences (38)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
@@ -466,6 +491,7 @@ control was written for: a fault often breaks more than one rule.)
 | `named` | The first relocation on code is made to name the function it is on, and the function is translated all the same: the place it names would have moved | default: 1 of 1 |
 | `unguarded` | The loads that stand for a matrix load under a guard have no guard | default: 6 of 6; `=8`: 3 of 3 |
 | `lanes` | In the sequence that stands for a matrix load or product, a value is taken from another lane, or another part of the lane's number | default: 13 of 13; `=8`: 9 of 9 |
+| `lane_unread` | Every `S2R` of `SR_LANEID` that the translator puts in for matrix sequences (at the entry below level 3, at the instruction at level 3) is left out with its line of the map, at every attempt: the sequences take for the lane what their register holds (the first head of pull request #16 at `VF_BORROW=3`). The rule of section 2, "The lane", names the register and what wrote it | the default list of `controls.sh` (54 cubins, with `triton_sort_topk.sm_75.cubin`): default 14 of 14, `=8` 10 of 10 (2026-12-01) |
 | `unwaited` | In such a sequence, what reads the result of shuffles does not wait for them | default: 13 of 13; `=8`: 9 of 9 |
 | `unordered` | Where a store before a matrix load reads, as nothing orders it, a destination that the sequence writes with arithmetic first: the lanes of the rows of a plain load go into its destinations, and the arithmetic of a transposed one does not wait for the shuffles before it (as until 2026-11-23: the store may store the lane) | default: 1 of 1; `=8`: 1 of 1 |
 | `complement_rewritten` | In the ORIGINAL, where an instruction under the complement of the guard of a store writes a register that the store reads as data, with nothing waited for between them, an instruction between them that can write a predicate besides its result writes the store's predicate, and that program is translated as it is: the write then runs in lanes where the store may not have read the register yet | default: 1 of 1 |
