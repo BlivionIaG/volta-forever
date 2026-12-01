@@ -5394,23 +5394,26 @@ def main():
                 for ii in range(n_a):
                     at_i = 16 * ii
                     ws, ks = set(), set()
-                    if at_i in arrive_loads:
-                        ws |= arrive_loads[at_i][1]
-                        ks |= arrive_loads[at_i][1]
-                    else:
-                        for new_p, w_p in by_origin.get(at_i, ()):
-                            d_p = mc.decode(70, int.from_bytes(code[new_p:new_p + 16], 'little'))
-                            if d_p is None:
-                                continue
-                            ug_p = d_p.ops.get('Pg', 7) == 7 and not d_p.ops.get('Pg@not', 0)
-                            for ll, rr in d_p.writes:
-                                if ll == 'R' and rr in watch_arr:
-                                    ws.add(rr)
-                                    if ug_p:
-                                        ks.add(rr)
-                        body_a = (ta[ii] or '').split(' ', 1)[1] if (ta[ii] or '').startswith('@') else (ta[ii] or '')
-                        if body_a.startswith(('CALL', 'JCAL')):
-                            ws |= watch_arr
+                    # What each instruction of the translation writes is a definition at its
+                    # original, killing the ones before only where that instruction is under no
+                    # guard: a whole-row load too, which rows_loaded asks to be a load of the
+                    # program under no predicate, but whose words are taken here as they are.
+                    # (Until this was written so, a whole-row load killed what it writes whatever
+                    # the guards of its words. Killing less leaves more loads reaching a half, each
+                    # one more scoreboard for it to wait for: for a check, that is the safe side.)
+                    for new_p, w_p in by_origin.get(at_i, ()):
+                        d_p = mc.decode(70, int.from_bytes(code[new_p:new_p + 16], 'little'))
+                        if d_p is None:
+                            continue
+                        ug_p = d_p.ops.get('Pg', 7) == 7 and not d_p.ops.get('Pg@not', 0)
+                        for ll, rr in d_p.writes:
+                            if ll == 'R' and rr in watch_arr:
+                                ws.add(rr)
+                                if ug_p:
+                                    ks.add(rr)
+                    body_a = (ta[ii] or '').split(' ', 1)[1] if (ta[ii] or '').startswith('@') else (ta[ii] or '')
+                    if body_a.startswith(('CALL', 'JCAL')):
+                        ws |= watch_arr
                     writes_a.append(ws)
                     kills_a.append(ks)
                 reach_a = [{r: {-1} for r in watch_arr} if ii == 0 else None for ii in range(n_a)]
