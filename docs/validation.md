@@ -380,6 +380,65 @@ with the next instruction waiting, and the distances between the steps and after
   shuffle, which reads the register in other lanes. (Until 2026-11-23 such a write was objected
   to.) The controls `complement_rewritten` (a write of that predicate between them, in the
   program) and `complement_same` (the write under the store's own guard) are objected to.
+- An instruction that names a scoreboard for its result (a load, a shuffle, an `S2R`, a
+  conversion, arithmetic on doubles) writes its registers when it is done, which the scoreboard
+  says, and not a number of cycles after it is issued (`docs/translator.md`, "Slow operations:
+  results written late"): on a V100 a reader that does not wait reads what the register held
+  before, and a write may be written over by the result that arrives after it. So, from such an
+  instruction on, in straight-line code, nothing reads or writes a register or a predicate that
+  it writes before a wait for that scoreboard, or for one that a later instruction of the same
+  unit (the same mnemonic, or arithmetic on doubles after arithmetic on doubles) names for its
+  result: such instructions are done in the order issued (`results_unwaited`). A `DEPBAR` (a wait
+  until only some of the scoreboard's instructions are pending) ends the walk, as a branch does.
+  Let be: an instruction under the complement of the writer's guard, on the same predicate, which
+  nothing between them writes (it runs in the lanes where the writer did not); a write by an
+  instruction of the same unit, which writes after the writer (the register is no longer
+  followed); and, where the writer is under a guard, a reader under no guard or another one,
+  which reads the register in lanes where the writer did not run too, and whose result may be
+  used in those lanes only: not followed. A reader under the writer's own guard, and any reader
+  of a writer under no guard, runs where the result is still to come. The rule judges a writer
+  and what reads or writes its register where either of the two is the translation's (changed,
+  added or rebuilt: any line of the map but `same`). Two instructions of the program kept as
+  they are keep the compiler's schedule (what each waited for, the first instruction of what it
+  became waits for: the first rule of this list) and are not judged; the register is followed on
+  past such a reader, and no longer past such a write. NVIDIA's own code does not always hold to
+  the rule: run on the native sm_70 code of the 418 cubins of PyTorch's last wheel with code for
+  Volta (section 5), with every instruction judged, it follows 3,257,460 results and objects
+  twice, both in one function of cub's `DeviceScanKernel`: an `LDS.128` of R12 to R15 on
+  scoreboard 0, then, three instructions later, a `SHFL` on scoreboard 2 that writes R14, with no
+  wait for 0 between them. The compiler takes the shuffle to be done after the load; two such
+  places do not make a rule of the hardware, and no order between two mnemonics is taken here.
+  Scoped as above (all of that code is the program's own), it objects to nothing. The same code
+  has 520 writes of the same unit in 24 cubins (`LDS.U.128 R8, [0x8400]` then `LDS.U R10,
+  [0x8408]` with no wait between, in cub's radix sort) and none of the other two cases. The wait
+  for a later instruction of the same unit is how NVIDIA's sm_75 code counts on that order
+  (cuDNN's `volta` kernels: `LDS.U.128 R244, [R174+0x920]` on scoreboard 2, then `LDS.U.128 R180,
+  [R173+0x820]` on 3, and an `HMMA` reads R244 after a wait for 3 and 4 and none for 2; `I2F.S8
+  R92, R92` on 0, `I2F.S8 R91, R91` on 1, and the `FFMA` that reads R92 waits for 1 and 4): a
+  translation that rebuilds such a reader may count on it too. Readers under another guard are
+  what the translation adds where an instruction under a guard has a uniform register in its
+  address (cuSPARSE's `coomv_transpose_kernel`: `@P0 LDS.U.64 R8, [R30]`, then `IMAD.WIDE.U32
+  R30, R8, 0x1, R26` under no guard for the address of `@!P0 LDG.E.U8.CONSTANT.SYS R16, [R30]`,
+  the original's `[R8.64+UR4]`). On the translations of the 36 sm_75 cubins of `tests/kernels`
+  and `tests/kernels/translate`, PyTorch's 475, the 8,216 distinct cubins of Triton's corpus and
+  the 2,283 distinct ones of the held-out corpus, at the default and at `VF_BORROW` 1, 3 and 8
+  (2026-12-01): 44,027 translations at 0 problems, 48,793,057 results followed, 5,867 writes of
+  the same unit in 86 cubins, 4 readers under another guard (the one of cuSPARSE's 0046, at
+  each setting); the scope left out nothing that the rule would have objected to, and the wait
+  for a later instruction of the same unit decided nowhere. (Not translated: the three cubins
+  that neither translator reads, below, at each setting, and NVSHMEM's 0002 at `VF_BORROW=8`,
+  which the translator refuses whole there: "a frame was added to a function that has no frame
+  attributes to raise".) The whole validator, on 6,477 of these translations (PyTorch's, those
+  of the 36 test cubins, and those with matrix sequences: 4,204 of Triton's and 229 of the
+  held-out corpus's), finds 0 problems. (Until 2026-12-01 nothing looked at these readers. In the
+  sequence of a matrix load, the arithmetic that adds the part of the lane to the address that a
+  shuffle brings waits for the shuffles; the control `unwaited` takes that wait away. It was
+  objected to at the default only because the shuffles read late the lanes of the rows, in
+  registers above the program's that the next sequence writes again, and at `VF_BORROW=8`, where
+  those registers are borrowed ones of the program, by nothing: in Triton's `k_dot`
+  (`tests/kernels/translate/triton_dot.sm_75.cubin`), `LEA R8, R68, R8, 0x2` read R8 seven cycles
+  after `SHFL.IDX PT, R8, R13, R69, 0x1f` with no wait for its scoreboard, which on a V100 is what
+  R8 held before, and `LDS.U R8, [R8]` then loads from a wrong address.)
 
 ### What the validator does not check
 
@@ -428,6 +487,17 @@ the controls need), 2026-11-23:
 
 Eighty minutes with 24 processes.
 
+Again on 2026-12-01, with the rule `results_unwaited` (section 2, "The schedule"), on the 55
+cubins that `controls.sh` names when it is given none (`triton_dot.sm_75.cubin` among them since
+that day): **127 of the 130 controls are objected to**, each in every cubin whose translation it
+changes, but in the 9 cases of `RIGHT_THERE` (all met); `boardless` and `unmasked` change
+nothing; `copy_after_write` is of another kind; the translation as it is: 0 problems in the 55
+cubins, at each of the five settings. On the 14 other sm_75 cubins of the repository (the others
+of `tests/kernels` and `tests/kernels/ptx-cases`, and the sm_75 members of its fat binaries,
+those that are not one of these byte for byte), the 66 controls that change their translations
+are objected to wherever they do, and the translation as it is has 0 problems at each setting
+(none is added to the default list: they show no control that the default list does not).
+
 Of the fourteen controls written since, three are in section 8 (`doublesoon`, `doubleacross`,
 `drainless`), and two are in section 2 (`rebatched` and `undrained`, "The schedule"). Two others came on 2026-11-26 with the rule on pairs of uniform registers (section 2, "Ordinary
 registers"; pull request #15): `unpaired` gives the upper half of a 64-bit uniform operand
@@ -462,9 +532,23 @@ translator's own attempt fail, the function is translated another
 way or refused. `controls.py` prints `refused` for a cubin where all that a control changed is
 functions that the translator then refused (they are traps: nothing of it reaches the validator),
 and `=` where it changed neither the code, nor the map, nor the lives; neither counts as a
-change. `tests/sass/controls.sh`, and `controls.py` run by itself, fail on every other cubin whose
-translation a control changes and where the validator finds nothing, but for the 10 cases of the
-list `RIGHT_THERE` of `controls.py`, each looked at. (Until 2026-11-23 one objection anywhere was
+change. For `written_pair`, `refused` also where no instruction of the translation has a pair
+that it writes (`pairs_written`): the translator refused every pair that the control gave (a
+borrowed register would receive a result that nothing announces), gave level 2 up and translated
+the function at level 1, with pairs above the program's registers. In Triton's `k_dot` at
+`VF_BORROW=1` the control gives `IMAD.HI.U32 R2, R0, 0x2, RZ` at 0x50 the pair R2 and R3, which
+it writes, the translator gives level 2 up at 0x3a0 (`LDS.U.128 R4, [R77]`: "a borrowed register
+receives at 0x3a0 a result that nothing announces"), and what comes out (`IMAD.WIDE.U32 R94, R0,
+0x2, RZ` where the translation as it is has `IMAD.WIDE.U32 R68, R0, 0x2, RZ`, 107 registers and
+not 104) is, code, map and lives, byte for byte the translation that the translator makes when no
+pair at all can be had at level 2: different from the translation as it is, right (the validator
+finds nothing), and with nothing of the control in it. A pair that the control gives and the
+translator keeps is a `pool` line of the result, which `pairs_written` reads: a cubin with one is
+validated as before. (Until 2026-12-01 such a cubin counted as changed: the run that added
+`triton_dot.sm_75.cubin` to the cubins took it for a hole of the validator, and cuDNN's 0086, the
+same case, was in `RIGHT_THERE`.) `tests/sass/controls.sh`, and `controls.py` run by itself, fail
+on every other cubin whose translation a control changes and where the validator finds nothing,
+but for the 9 cases of the list `RIGHT_THERE` of `controls.py`, each looked at. (Until 2026-11-23 one objection anywhere was
 enough: the validator could have lost its objection to a control in every other cubin unnoticed.) The tables give, for each pass, in how
 many cubins the control changed the translation and in how many of those the validator objected.
 (`summary.tsv` of the run has the first objection to each, which is not always the one the
@@ -492,7 +576,7 @@ control was written for: a fault often breaks more than one rule.)
 | `unguarded` | The loads that stand for a matrix load under a guard have no guard | default: 6 of 6; `=8`: 3 of 3 |
 | `lanes` | In the sequence that stands for a matrix load or product, a value is taken from another lane, or another part of the lane's number | default: 13 of 13; `=8`: 9 of 9 |
 | `lane_unread` | Every `S2R` of `SR_LANEID` that the translator puts in for matrix sequences (at the entry below level 3, at the instruction at level 3) is left out with its line of the map, at every attempt: the sequences take for the lane what their register holds (the first head of pull request #16 at `VF_BORROW=3`). The rule of section 2, "The lane", names the register and what wrote it | the default list of `controls.sh` (54 cubins, with `triton_sort_topk.sm_75.cubin`): default 14 of 14, `=8` 10 of 10 (2026-12-01) |
-| `unwaited` | In such a sequence, what reads the result of shuffles does not wait for them | default: 13 of 13; `=8`: 9 of 9 |
+| `unwaited` | In such a sequence, what reads the result of shuffles does not wait for them | the default list of `controls.sh` (55 cubins, with `triton_dot.sm_75.cubin`): default 15 of 15, `=8` 11 of 11 (2026-12-01; in `triton_dot.sm_75.cubin` at `=8` by `results_unwaited` alone, section 2, "The schedule") |
 | `unordered` | Where a store before a matrix load reads, as nothing orders it, a destination that the sequence writes with arithmetic first: the lanes of the rows of a plain load go into its destinations, and the arithmetic of a transposed one does not wait for the shuffles before it (as until 2026-11-23: the store may store the lane) | default: 1 of 1; `=8`: 1 of 1 |
 | `complement_rewritten` | In the ORIGINAL, where an instruction under the complement of the guard of a store writes a register that the store reads as data, with nothing waited for between them, an instruction between them that can write a predicate besides its result writes the store's predicate, and that program is translated as it is: the write then runs in lanes where the store may not have read the register yet | default: 1 of 1 |
 | `complement_same` | In the ORIGINAL, such a write is put under the store's own guard, and that program is translated as it is | default: 1 of 1 |
@@ -540,7 +624,7 @@ control was written for: a fault often breaks more than one rule.)
 | `no_borrow_wait` | Where the first instruction of what an instruction became waits for the six scoreboards, it waits for what the original waited for only | default: 9 of 9; `VF_BORROW=1`: 26 of 28 |
 | `no_late_borrow` | An instruction of the program that reads a borrowed register late does not say when it has read | default: 9 of 9; `VF_BORROW=1`: 20 of 20 |
 | `late_writer` | A late writer (`MIO_FAST` or `MIO_SLOW`) of the translation that writes a borrowed register does not say when it writes (pull request #22). `R3a` objects first, or the check of `FLO` of `UFLO`, or where it is the `S2R` of a lane of a matrix sequence, the rule of that sequence | the sm_75 cubins of `tests/kernels`: default 2 of 2, `VF_BORROW=1`: 12 of 12; the two `k_uflo` cubins and the 16 of the held-out corpus whose translation the pull request changes: default 10 of 10, `VF_BORROW` 1, 3 and 8: 18 of 18 (2026-11-30) |
-| `written_pair` | The pair given at an instruction is one that the original instruction writes | default: 1 of 1; `VF_BORROW=1`: 9 of 10 |
+| `written_pair` | The pair given at an instruction is one that the original instruction writes | the default list of `controls.sh` (55 cubins): default 1 of 1, `VF_BORROW=1` 9 of 9, and `refused` in `triton_dot.sm_75.cubin` and cuDNN's 0086, where the translator keeps no pair that it gives (`pairs_written`, above; 2026-12-01) |
 | `shared_home` | What the homes take is forgotten once they are chosen: a register given at an instruction may be the home of a uniform register that is alive there | default: 2 of 2; `VF_BORROW=1`: 6 of 6 |
 | `overlap_pool` | The same for the pairs only | default: 1 of 1; `VF_BORROW=1`: 5 of 5 |
 | `short_home` | The declarations say less than the life of a uniform register in its home: an instruction of the life that neither reads nor writes it is left out (the translation is as it was: what the validator is told is wrong) | default: 1 of 2; `VF_BORROW=1`: 19 of 20 |

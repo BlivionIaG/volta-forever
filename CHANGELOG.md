@@ -4,6 +4,27 @@
 
 ### Fixed
 
+- The validator (`reference/validate.py`) did not look at what reads a register that an
+  instruction writes when a scoreboard says (a shuffle, a load, an `S2R`): on a V100 a reader
+  that does not wait for that scoreboard reads what the register held before. A rule now asks
+  that nothing read such a register or predicate, or write it otherwise than an instruction of the
+  same unit, in straight-line code, before a wait for that scoreboard or for one that a later
+  instruction of the same unit names, where either of the two instructions is the translation's
+  (two of the program kept as they are keep the compiler's schedule: twice in cub's
+  `DeviceScanKernel`, NVIDIA's own sm_70 code has a shuffle write a register that a load of
+  shared memory issued before it has yet to write) (`results_unwaited`; `docs/validation.md`,
+  section 2, "The schedule"). The control
+  `unwaited` (no wait for the shuffles of a matrix load before the arithmetic that reads the
+  addresses they bring) passed at `VF_BORROW=8` in Triton's `triton_dot.sm_75.cubin`, where the
+  registers of the lanes are borrowed ones and no other rule looked: it is objected to there now,
+  and `triton_dot.sm_75.cubin` is among the cubins of `tests/sass/controls.sh`. The translations
+  of the test cubins and of PyTorch's, Triton's and the held-out cubins, at the default and at
+  `VF_BORROW` 1, 3 and 8 (44,027 translations), have no problem with the rule. And
+  `reference/controls.py` took `written_pair` for a control that changes a translation where the
+  translator refused every pair that it gave and translated the function otherwise (at level 1,
+  byte for byte as when no pair can be had at level 2): such a cubin is `refused` now, as
+  `triton_dot.sm_75.cubin` at `VF_BORROW=1` and cuDNN's 0086, which was a case of `RIGHT_THERE`.
+  No translation changes.
 - The layer's cache of adapted PTX (`.p` entries, since pull request #17): an entry whose stored
   length the compressed stream cannot reach is refused before anything is reserved (a damaged or
   forged entry claiming 1 GiB made the process reserve and zero 1 GiB before refusing it); an
