@@ -1286,8 +1286,19 @@ on the later card first, and on the V100 later, is a process with both from its 
   failed with 14 kernels refused; the V100 alone: 0.045; both in one process: 0.031 and 0.046; also
   with `VF_LAZY=0` and with `VF_PROXY_CACHE=0`). vLLM's own tensor parallelism on both cards, in one
   process tree through `vf`, gave the same answers as one process per card at the same speed. This
-  release keeps the 3090's cubin beside the V100's translation instead (the same code for the 3090);
-  it was not run on such a machine.
+  release keeps the 3090's cubin beside the V100's translation instead (the same code for the 3090),
+  and the reporter ran it there too (`main` at 2cd5e9b, built from source; `docs/reports/`): their
+  `torch.mm` was right on every card in all 15 rows (each card alone and both in three orders, by
+  default, with `VF_LAZY=0` and with `VF_PROXY_CACHE=0`), with no kernel refused;
+  `tests/gpu/mixed-gpus.py` passed in both orders, with `VF_LAZY=1` and `0` (with every line it
+  expects at `VF_CAPABILITY=7.0`: by default it took the 7.5 that the V100 is told for its
+  architecture, and did not check the refusal there; it now sets the capability itself); vLLM's
+  tensor parallelism over both cards in one process tree ran at the speed of one process per card
+  (prefill 7,115 to 7,119 tokens/s, decode at batch 32 2,197 to 2,206, one stream 199, against 7,049
+  to 7,058, 2,202 to 2,207 and 199), and `vf vllm serve --tensor-parallel-size 2` gave the answers of
+  one process per card; an RTX 2060 (sm_75) beside both was right too. A run of their `torch.mm`
+  took 2.2 to 2.4 s with both cards, 1.9 to 2.0 s with the 3090 alone, with the layer's cache and
+  without ([issue #27](https://github.com/nbald/volta-forever/issues/27#issuecomment-7308855606)).
 
 ## What was not tried
 
