@@ -201,6 +201,7 @@
   `VF_BORROW=3`, the register that its matrix load takes for the lane back to its last writer, an
   `S2R` of `SR_LANEID`; on the pull request's first head it fails (R8, written by the `LEA`).
   `tests/sass/controls.sh` takes the file in its default list.
+- Validator and plan checker (`reference/validate.py`, `reference/qcheck.py`, `reference/controls.py`, `tests/sass/controls.sh`): added rules for companion address hoisting (`VF_COMPANIONS=1`, including `qcheck.py` checks that companions are made at whole places and stand on every path), per-interfering-group HMMA scoreboards derived independently from decoded sm_70 `HMMA.884` operands, arrival-wait checks for un-barriered whole-row loads against decoded `Ra`/`Rb` reads, and `.reuse` mark checks on translation-made instructions; added 8 negative controls (`halfsplit`, `halfnoarrive`, `halfreuse`, `halfnoyield`, `compnotsettled`, `compbadlane`, `compdrop`, `compnonwhole`) and a sixth `companions` pass (`VF_COMPANIONS=1`) to `controls.sh`.
 
 ## 0.1.6 (2026-11-25)
 
