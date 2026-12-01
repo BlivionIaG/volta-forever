@@ -43,7 +43,9 @@
 // every device, on any. Unset (0), cuDeviceGetCount fails (801, as the layer answers for a function
 // the driver does not have; `counted` counts its calls), device 1 is of 9.0 and the others of 7.0,
 // and the code for sm_70 is taken, as before. `library_image` and `library_size` are the image that
-// the last library was loaded from, as the driver was given it.
+// the last library was loaded from, as the driver was given it. The capability of a device
+// (cuDeviceComputeCapability, cuDeviceGetAttribute 75 and 76) and the binary version of a function
+// or kernel on it are its architecture.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -256,6 +258,18 @@ CUresult cuDeviceComputeCapability(int *major, int *minor, int device) {
     }
     *major = device == 1 ? 9 : 7;
     *minor = 0;
+    return 0;
+}
+// The two attributes of the compute capability (75, 76), of the same architectures; any other is
+// not answered (801, as before this function was here: the layer's question about multicast
+// gets no answer).
+CUresult cuDeviceGetAttribute(int *value, int attribute, int device) {
+    int major, minor;
+    if (!value) return INVALID_VALUE;
+    if (attribute != 75 && attribute != 76) return 801;
+    CUresult result = cuDeviceComputeCapability(&major, &minor, device);
+    if (result) return result;
+    *value = attribute == 75 ? major : minor;
     return 0;
 }
 CUresult cuCtxCreate_v2(void **context, unsigned flags, int device) {
@@ -555,9 +569,13 @@ static CUresult ask(void *handle) {
     ++asked;
     return 0;
 }
-// The architecture of device `device` (0, the V100: 7.0; 1: 9.0), and what code of `object` the
-// driver compiles there: its latest PTX that the device reaches.
-static int device_sm(int device) { return device == 1 ? 90 : 70; }
+// The architecture of device `device` (0, the V100: 7.0; 1: 9.0; with `device_count`, that of
+// `device_arch`), and what code of `object` the driver compiles there: its latest PTX that the
+// device reaches.
+static int device_sm(int device) {
+    if (device_count && device >= 0 && device < device_count && device < 8) return device_arch[device];
+    return device == 1 ? 90 : 70;
+}
 static int compiled_for(int object, int device) {
     int best = 0;
     for (int t = 0; t < objects[object].target_count; ++t)

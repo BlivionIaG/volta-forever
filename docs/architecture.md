@@ -136,6 +136,9 @@ proxy did before it asked, so that a process asks the driver this once.
   made, is refused (`kernels::verdict`).
 - **V100s only**, or the driver has not answered: as before.
 
+In a process with both, the lines that say what a caller is told name the V100s, from the same
+answer (section 4: only a V100 is told something else than its own capability).
+
 What the translation cache keeps is the code made for the V100, the same in a process of V100s
 only and in a mixed one; a later card is always given the program's own code, never from the
 cache, and the manifests of deferred libraries are read only where libraries are deferred.
@@ -508,17 +511,34 @@ library loaded after that is not looked at. `VF_CAPABILITY_ALL=1` tells a CUDA r
 and the code that uses it, what was asked all the same, for a program that does not launch the kernels it would
 choose for it (the SGLang guide: SGLang selects its quantized experts from PyTorch's
 capability); a library that asks for itself without that runtime (cuDNN, cuFFT, cuSOLVER)
-chooses only its own kernels by the answer, and is still told what its code allows. The proxy checks the queried
-device's physical major and minor before changing an answer. Other GPUs keep their
-physical values, including in a mixed-device process. A code-free client using the
-proxy without the launcher gets the physical capability by default.
+chooses only its own kernels by the answer, and is still told what its code allows.
+
+All of this is of a V100. The proxy reads the queried device's own major and minor first
+(both: a Turing card shares the V100's major, an Ampere card can share its minor), and only
+for a V100 does it look at the caller, take its decision (once for each caller) and say it.
+Any other GPU is answered its own capability, to every caller, by the driver alone; a load
+looks at its caller (for the code it is given) only where it adapts code for a V100 (a module
+in a context on one; a library in a process that has one); and the architecture of a kernel's
+machine code is raised only on a V100. So in a process with a V100 and a later card (section
+3), the same caller is told 7.5 of the V100 and 8.6 of an RTX 3090, and the line that says what
+it is told names the V100s: `.../libcudart.so.13 is told compute capability 7.5 for GPU 0 (sm_70;
+the others of this process are told their own): its code starts there`. In a process with later
+cards only, no caller is told anything but the truth, and no line says what one is told. (Until
+2026-12-01 the proxy looked at the caller of `cuDeviceGetAttribute`, and at `VF_CAPABILITY=8.0` and
+above at that of a load, before it looked at the device: the answers were the device's own, but
+the CUDA 13 runtime of a process with an RTX 3090 alone was said to be told 7.5, issue #27.) In a
+process of V100s only the lines are what they were. A code-free client using the proxy without
+the launcher gets the physical capability by default.
 
 vLLM also asks NVML for the compute capability before creating a CUDA context. Under
 `vf` or `vf venv`, the audit library binds `nvmlDeviceGetCudaComputeCapability` to a
 wrapper. It calls NVIDIA's function with the original device handle and, on success
 for an sm_70 GPU, reports 7.5 by default or the value of `VF_CAPABILITY`, to every
 caller: the limit above, by the code a caller is given, is not applied there, so told 8.0
-a program that reads NVML and a CUDA runtime that is told 7.5 give it two answers. This covers
+a program that reads NVML and a CUDA runtime that is told 7.5 give it two answers. The
+audit library is loaded before the driver can list the GPUs, so this is decided at each
+answer, by NVIDIA's answer for the device asked about: any other GPU is reported its own
+capability, and the audit library says nothing of what it reports. This covers
 Python's `ctypes` lookup via `dlsym` and native calls through the ELF procedure
 linkage table. Native clients compiled with `-fno-plt` can read the physical value
 through a direct data relocation. Running outside VF or with `vf --no-audit` also

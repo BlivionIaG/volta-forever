@@ -102,7 +102,11 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
 // ---- device capability -----------------------------------------------------------------------------
 //
 // The answer depends on the caller (`callers`): the exported functions jump to their body with the
-// address they will return to as one more argument.
+// address they will return to as one more argument. It depends on the device first: only a V100 is
+// told anything but its capability, and the caller is looked at (and what it is told said, once)
+// only when it asks about one. Another GPU of the process, and every GPU of a process without a
+// V100, is answered by the driver alone, to every caller (until issue #27 the caller was looked at
+// whatever the device, and what it would be told of a V100 was said in a process that had none).
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -119,20 +123,26 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
     if !matches!(attribute, ATTRIBUTE_CAPABILITY_MAJOR | ATTRIBUTE_CAPABILITY_MINOR) {
         return result;
     }
-    let Some((major, minor)) = callers::device_capability(caller) else {
-        return result;
-    };
     // A single attribute cannot identify Volta: Turing shares its major, Ampere can share its minor.
-    let (physical, reported, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
-        (7, major, ATTRIBUTE_CAPABILITY_MINOR, 0)
+    let (physical, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
+        (7, ATTRIBUTE_CAPABILITY_MINOR, 0)
     } else {
-        (0, minor, ATTRIBUTE_CAPABILITY_MAJOR, 7)
+        (0, ATTRIBUTE_CAPABILITY_MAJOR, 7)
     };
-    if reported != physical && unsafe { *value } == physical {
-        let mut other = -1;
-        if unsafe { real(&mut other, other_attr, device) } == CUDA_SUCCESS && other == other_physical {
-            unsafe { *value = reported };
-        }
+    if unsafe { *value } != physical {
+        return result;
+    }
+    let mut other = -1;
+    if unsafe { real(&mut other, other_attr, device) } != CUDA_SUCCESS || other != other_physical {
+        return result;
+    }
+    if let Some((major, minor)) = callers::device_capability(caller) {
+        let told = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
+            major
+        } else {
+            minor
+        };
+        unsafe { *value = told };
     }
     result
 }
@@ -496,12 +506,14 @@ pub(crate) enum Gpus {
     /// (before `cuInit`, or an error): images are adapted as they always were.
     Adapted,
     /// None is (a process that sees only a later card, by `CUDA_VISIBLE_DEVICES` or because the
-    /// machine has no V100): nothing is adapted; the driver is given the program's code as it is.
+    /// machine has no V100): nothing is adapted; the driver is given the program's code as it is,
+    /// and no caller is told anything but the truth (`callers`).
     NoneAdapted,
     /// Some are and some are not (a V100 beside a later card): the image of a library keeps the
     /// later card's code beside what replaces it for the V100 (`images::ForLibrary`), and the
     /// lookup of a kernel refused for the V100 is answered by the driver in a context on a card that
-    /// takes that code (`refused_here`).
+    /// takes that code (`refused_here`); a caller is told something else than its own capability
+    /// of the V100s only, and the line that says so names them (`told_gpus`).
     Mixed,
 }
 
@@ -533,7 +545,7 @@ pub(crate) fn gpus() -> Gpus {
         _ => return kept_census(Gpus::Adapted),
     }
     let device_sm = config().policy.device_sm;
-    let mut others = Vec::new();
+    let (mut others, mut adapted) = (Vec::new(), Vec::new());
     for ordinal in 0..devices {
         let (mut device, mut major, mut minor) = (0, -1, -1);
         if unsafe { get(&mut device, ordinal) } != CUDA_SUCCESS
@@ -544,6 +556,8 @@ pub(crate) fn gpus() -> Gpus {
         let sm = (major * 10 + minor) as u32;
         if sm != device_sm {
             others.push(format!("{ordinal} (sm_{sm})"));
+        } else {
+            adapted.push(ordinal.to_string());
         }
     }
     let answer = match others.len() {
@@ -551,6 +565,9 @@ pub(crate) fn gpus() -> Gpus {
         n if n == devices as usize => Gpus::NoneAdapted,
         _ => Gpus::Mixed,
     };
+    if answer == Gpus::Mixed {
+        let _ = TOLD_GPUS.set(adapted.join(", "));
+    }
     if GPUS.swap(census_code(answer), Relaxed) == 0 {
         match answer {
             Gpus::Adapted => {}
@@ -569,6 +586,22 @@ pub(crate) fn gpus() -> Gpus {
         }
     }
     answer
+}
+
+/// Of a process with a V100 beside a later card (`Gpus::Mixed`): the ordinals of its GPUs of the
+/// architecture this library adapts code for, as `0, 2` (set before `GPUS` says `Mixed`).
+static TOLD_GPUS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The GPUs of which a caller is told what `callers` decides, said with that decision where the
+/// process also has a GPU that this library does not adapt code for, which is told its own
+/// capability (`Gpus::Mixed`): their ordinals, as `0, 2`. `None` in a process of V100s only (the
+/// lines say what they always said), and in one without a V100, whose callers are told nothing but
+/// the truth and of which nothing is said.
+pub(crate) fn told_gpus() -> Option<&'static str> {
+    if gpus() != Gpus::Mixed {
+        return None;
+    }
+    TOLD_GPUS.get().map(String::as_str)
 }
 
 /// What `GPUS` keeps for `answer`.
@@ -683,10 +716,22 @@ thread_local! {
     static LOADING_TOLD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// What the caller of a load is told (`callers::told_sm`), or, for a load of the layer's own, what
-/// the program whose image it is was told.
-fn told_caller(caller: usize) -> Option<u32> {
-    LOADING_TOLD.get().or_else(|| callers::told_sm(caller))
+/// What the caller of a load is told (`callers::told_sm`, where the load `adapts` code for the
+/// V100), or, for a load of the layer's own, what the program whose image it is was told.
+fn told_caller(caller: usize, adapts: impl FnOnce() -> bool) -> Option<u32> {
+    LOADING_TOLD.get().or_else(|| callers::told_sm(caller, adapts))
+}
+
+/// Whether a module or a link adapts code for the V100, for `callers::told_sm`: never in a process
+/// without a V100; in one with a later card beside it, where `here` says so (a context on a V100);
+/// in one of V100s only, or whose GPUs the driver did not say, always, without asking the driver
+/// more (as before). (A library is adapted wherever the process has a V100.)
+fn adapts_for_v100(here: impl FnOnce() -> bool) -> bool {
+    match gpus() {
+        Gpus::NoneAdapted => false,
+        Gpus::Mixed => here(),
+        Gpus::Adapted => true,
+    }
 }
 
 /// Loads the cubin at `image` for the layer itself, as a library or as a module of the current
@@ -783,7 +828,7 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *cons
 }
 
 unsafe extern "C" fn module_load_data(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-    let _told = images::ForCaller::told(told_caller(caller));
+    let _told = images::ForCaller::told(told_caller(caller, || adapts_for_v100(context_needs_adapting)));
     let real = real!(cuModuleLoadData: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CUresult);
     let result = unsafe {
         load(
@@ -817,7 +862,7 @@ unsafe extern "C" fn module_load_data_ex(
     values: *mut *mut c_void,
     caller: usize,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(caller));
+    let _told = images::ForCaller::told(callers::told_sm(caller, || adapts_for_v100(context_needs_adapting)));
     let real = real!(cuModuleLoadDataEx: ModuleLoadEx);
     let result = unsafe {
         load(
@@ -838,7 +883,7 @@ pub unsafe extern "C" fn cuModuleLoadFatBinary(module: *mut *mut c_void, image: 
 }
 
 unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(caller));
+    let _told = images::ForCaller::told(callers::told_sm(caller, || adapts_for_v100(context_needs_adapting)));
     let real = real!(cuModuleLoadFatBinary: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CUresult);
     let result = unsafe {
         load(
@@ -859,7 +904,7 @@ pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, path: *const c_c
 }
 
 unsafe extern "C" fn module_load(module: *mut *mut c_void, path: *const c_char, caller: usize) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(caller));
+    let _told = images::ForCaller::told(callers::told_sm(caller, || adapts_for_v100(context_needs_adapting)));
     let result = unsafe { load_file(module, path) };
     unsafe { in_context(result, module, "cuModuleLoad") }
 }
@@ -1216,7 +1261,7 @@ unsafe extern "C" fn library_load_data(
     library_values: *mut *mut c_void,
     library_count: c_uint,
 ) -> CUresult {
-    let _told = images::ForCaller::told(told_caller(noted_caller()));
+    let _told = images::ForCaller::told(told_caller(noted_caller(), || gpus() != Gpus::NoneAdapted));
     let _library = images::ForLibrary::load();
     let real = real!(cuLibraryLoadData: LibraryLoad<*const c_void>);
     let call = |code: *const c_void| unsafe {
@@ -1468,7 +1513,7 @@ unsafe extern "C" fn library_load_from_file(
     library_values: *mut *mut c_void,
     library_count: c_uint,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(noted_caller()));
+    let _told = images::ForCaller::told(callers::told_sm(noted_caller(), || gpus() != Gpus::NoneAdapted));
     let _library = images::ForLibrary::load();
     let real = real!(cuLibraryLoadFromFile: LibraryLoad<*const c_char>);
     let from_file = || unsafe {
@@ -1849,8 +1894,16 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
         return false;
     }
     let refused = kernels::first_refused(library);
-    let unchosen = || (lazy::is_lazy(library) || images::loaded_adapted(library)) && callers::has_own_code(caller);
-    if (refused.is_none() && !unchosen()) || !context_needs_adapting() {
+    let adapted = lazy::is_lazy(library) || images::loaded_adapted(library);
+    if refused.is_none() && !adapted {
+        return false;
+    }
+    // In a context on a later card, beside the V100 (`Gpus::Mixed`), the module is given, and the
+    // caller is not looked at: what it is told of a V100 is said where it is told of one.
+    if gpus() == Gpus::Mixed && !context_needs_adapting() {
+        return false;
+    }
+    if (refused.is_none() && !callers::has_own_code(caller)) || !context_needs_adapting() {
         return false;
     }
     if !module.is_null() {
@@ -2247,7 +2300,9 @@ unsafe extern "C" fn link_add_data_v1(
     options: *mut c_int,
     values: *mut *mut c_void,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(noted_caller()));
+    let _told = images::ForCaller::told(callers::told_sm(noted_caller(), || {
+        adapts_for_v100(|| link_for_this_gpu(state))
+    }));
     let real = real!(cuLinkAddData: LinkAddData);
     unsafe {
         link_add_data("cuLinkAddData", state, input, data, size, |input, data, size| {
@@ -2282,7 +2337,9 @@ unsafe extern "C" fn link_add_data_v2(
     options: *mut c_int,
     values: *mut *mut c_void,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(noted_caller()));
+    let _told = images::ForCaller::told(callers::told_sm(noted_caller(), || {
+        adapts_for_v100(|| link_for_this_gpu(state))
+    }));
     let real = real!(cuLinkAddData_v2: LinkAddData);
     unsafe {
         link_add_data("cuLinkAddData", state, input, data, size, |input, data, size| {
@@ -2312,7 +2369,9 @@ unsafe extern "C" fn link_add_file_v1(
     options: *mut c_int,
     values: *mut *mut c_void,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(noted_caller()));
+    let _told = images::ForCaller::told(callers::told_sm(noted_caller(), || {
+        adapts_for_v100(|| link_for_this_gpu(state))
+    }));
     let real_file = real!(cuLinkAddFile: LinkAddFile);
     let real_data = real!(cuLinkAddData: LinkAddData);
     unsafe {
@@ -2348,7 +2407,9 @@ unsafe extern "C" fn link_add_file_v2(
     options: *mut c_int,
     values: *mut *mut c_void,
 ) -> CUresult {
-    let _told = images::ForCaller::told(callers::told_sm(noted_caller()));
+    let _told = images::ForCaller::told(callers::told_sm(noted_caller(), || {
+        adapts_for_v100(|| link_for_this_gpu(state))
+    }));
     let real_file = real!(cuLinkAddFile_v2: LinkAddFile);
     let real_data = real!(cuLinkAddData_v2: LinkAddData);
     unsafe {

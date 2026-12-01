@@ -35,6 +35,11 @@
 //! The code given to a caller follows what it is told: the images it loads are adapted for the
 //! architecture it is told (`told_sm`), so that a caller told 7.5 is given the sm_75 code of an
 //! image that also has PTX for sm_80.
+//!
+//! All this is of a V100. Any other GPU is told its own capability, to every caller, and a caller
+//! is looked at only when it asks about a V100, or loads code adapted for one (`hooks`): what it is
+//! told is said then, naming the V100s where the process also has a later card. A process without a
+//! V100 is told nothing but the truth, and nothing is said of what its callers are told.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -844,9 +849,18 @@ fn caller(return_address: usize) -> Decision {
         ),
         _ => path.to_string_lossy().into_owned(),
     };
+    // A caller is asked about only when it is told of a V100 (`hooks`). Beside a later card, which is
+    // told its own capability, the line names the V100s that it is said of; with V100s only it says
+    // what it always said.
+    let of = crate::hooks::told_gpus().map_or_else(String::new, |gpus| {
+        format!(
+            " for GPU {gpus} (sm_{}; the others of this process are told their own)",
+            config().policy.device_sm
+        )
+    });
     match (caller, config().capability, &limit) {
         (Caller::Native, _, _) => log::info(format_args!(
-            "{name} is told the real compute capability: it has code for this GPU"
+            "{name} is told the real compute capability{of}: it has code for this GPU"
         )),
         (_, Some((major, minor)), Some((sm, file))) => {
             let whose = if file.as_c_str() == path {
@@ -856,14 +870,14 @@ fn caller(return_address: usize) -> Decision {
             };
             if config().capability_all && program {
                 log::warn(format_args!(
-                    "{name} is told compute capability {major}.{minor}, as VF_CAPABILITY and VF_CAPABILITY_ALL ask, \
-                     although {whose} runs here from its code for sm_{sm}, in which the \
+                    "{name} is told compute capability {major}.{minor}{of}, as VF_CAPABILITY and VF_CAPABILITY_ALL \
+                     ask, although {whose} runs here from its code for sm_{sm}, in which the \
                      kernels that a program told {major}.{minor} chooses are not the real ones"
                 ))
             } else {
                 log::warn(format_args!(
-                    "{name} is told compute capability {}.{}, not the {major}.{minor} that VF_CAPABILITY asks: {whose} \
-                     runs here from its code for sm_{sm}, in which the kernels that a \
+                    "{name} is told compute capability {}.{}{of}, not the {major}.{minor} that VF_CAPABILITY asks: \
+                     {whose} runs here from its code for sm_{sm}, in which the kernels that a \
                      program told {major}.{minor} chooses are not the real ones ({})",
                     sm / 10,
                     sm % 10,
@@ -877,17 +891,17 @@ fn caller(return_address: usize) -> Decision {
             }
         }
         (_, Some((major, minor)), None) => log::info(format_args!(
-            "{name} is told compute capability {major}.{minor}, as VF_CAPABILITY asks"
+            "{name} is told compute capability {major}.{minor}{of}, as VF_CAPABILITY asks"
         )),
         (Caller::From(sm), None, _) => log::info(format_args!(
-            "{name} is told compute capability {}.{}: its code starts there",
+            "{name} is told compute capability {}.{}{of}: its code starts there",
             sm / 10,
             sm % 10
         )),
         (Caller::Direct, None, _) => log::info(format_args!(
-            "{name} is told compute capability 7.5: it has no embedded GPU code"
+            "{name} is told compute capability 7.5{of}: it has no embedded GPU code"
         )),
-        (Caller::Other, None, _) => log::info(format_args!("{name} is told the real compute capability")),
+        (Caller::Other, None, _) => log::info(format_args!("{name} is told the real compute capability{of}")),
     }
     decision
 }
@@ -899,9 +913,13 @@ fn caller(return_address: usize) -> Decision {
 /// the code for sm_80 that the image may also have. The caller that loads an image is the caller
 /// that asks what the GPU is, a CUDA runtime for the programs that use it. `None` for a CUDA
 /// runtime and the code that uses it with `VF_CAPABILITY_ALL=1`, which tells them what
-/// `VF_CAPABILITY` asks (`Decision::program`).
-pub fn told_sm(return_address: usize) -> Option<u32> {
-    if !limits_apply() {
+/// `VF_CAPABILITY` asks (`Decision::program`). `None` too, without looking at the caller, when
+/// `adapts` (asked only when the answer could matter) says that the load adapts nothing for the
+/// V100: a module in a context on a later card, any load of a process without a V100. The program's
+/// code goes to the driver as it is there, and what the caller would be told of a V100 is not said
+/// (until issue #27 it was, at the first load of a caller).
+pub fn told_sm(return_address: usize, adapts: impl FnOnce() -> bool) -> Option<u32> {
+    if !limits_apply() || !adapts() {
         return None;
     }
     let decision = caller(return_address);

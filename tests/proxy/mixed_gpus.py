@@ -33,6 +33,23 @@ cannot run, also in a process that saw only the 3090. What must hold:
                  later-only process after a V100-only one takes nothing adapted; the V100's entry of
                  the mixed process's fat binary is the V100-only process's translation, byte for byte
 
+What a caller is told of each GPU (`told-*`, by default and at VF_CAPABILITY=8.0): a CUDA 13 runtime
+(a library named libcudart.so.13, which the layer tells 7.5 of a V100: its code starts there) asks
+the capability of each device (cuDeviceGetAttribute 75 and 76, cuDeviceComputeCapability), loads a
+module in each later card's context, and a library. A GPU that the layer does not adapt code for is
+told its own architecture, and the line that says what a caller is told is said only once the caller
+is told of a V100, naming it in a process with a later card:
+
+  told-later-only  later cards only: every answer is the card's own, the architecture of a kernel's
+                   machine code too, and no line says what the runtime is told (until this test,
+                   `libcudart.so.13 is told compute capability 7.5: its code starts there`, said at
+                   its first question about the card, and at VF_CAPABILITY=8.0 at its first load)
+  told-mixed-*     a V100 and an sm_86 card, either listed first, two V100s beside one, and a Turing card
+                   (sm_75, whose major is the V100's) with both: the later cards' questions and loads
+                   first, each answered its own, with no line; then the V100's, answered 7.5 (8.0), and
+                   one line, which names the V100s; the later cards again, their own
+  told-v100-only   (control) V100s only: 7.5 (8.0), and the line as it always was
+
 Run with python3 tests/proxy/mixed_gpus.py path/to/libcuda.so.1. Each case runs in a process of its
 own.
 """
@@ -89,11 +106,25 @@ def cubin_for(sm):
 CUBIN = cubin_for(80)
 TEXT = (KERNELS / "k_basic.135.sm75.ptx").read_bytes()
 
+# A CUDA 13 runtime, to the layer (its file is named libcudart.so.13): it calls the functions of the
+# driver it is given, so that the address they return to is in it (no tail call, at -O0).
+CLIENT = """
+int query(int (*f)(int *, int, int), int *value, int attribute, int device) { return f(value, attribute, device); }
+int both(int (*f)(int *, int *, int), int *major, int *minor, int device) { return f(major, minor, device); }
+int module(int (*f)(void **, const void *), void **module, const void *image) { return f(module, image); }
+int library(int (*f)(void **, const void *, int *, void **, unsigned, int *, void **, unsigned), void **library,
+            const void *image) {
+    return f(library, image, 0, 0, 0, 0, 0, 0);
+}
+int binary(int (*f)(int *, int, void *, int), int *value, void *kernel, int device) { return f(value, 6, kernel, device); }
+"""
+
 
 class Process:
     """The layer over the stand-in, which lists devices of the architectures `archs`."""
 
     def __init__(self, proxy, mock, archs):
+        self.archs = archs
         self.api = c.CDLL(proxy)
         self.driver = c.CDLL(mock)
         c.c_int.in_dll(self.driver, "device_count").value = len(archs)
@@ -270,19 +301,96 @@ def mixed_reordered(p):
     assert p.kernel(library, REFUSED, 1)[0] == INVALID_PTX
 
 
+def told_lines():
+    """The lines that say what a caller is told."""
+    return [line for line in log().splitlines() if " is told " in line]
+
+
+def told(p):
+    """What a CUDA 13 runtime (CLIENT, as libcudart.so.13) is told of each device, and when it is said:
+    the questions and loads of the later cards first, then the V100's, then the later cards' again."""
+    client = c.CDLL(os.environ["MIXED_CLIENT"])
+    asked = os.environ.get("VF_CAPABILITY")
+    v100 = (8, 0) if asked == "8.0" else (7, 5)
+    later = [device for device, sm in enumerate(p.archs) if sm != 70]
+    v100s = [device for device, sm in enumerate(p.archs) if sm == 70]
+
+    def keep(image):
+        buffer = c.create_string_buffer(image)
+        p.kept.append(buffer)
+        return buffer
+
+    def answers(device):
+        """The device's capability, through each function: the V100's as told, any other GPU's own."""
+        major, minor, pair = c.c_int(-1), c.c_int(-1), (c.c_int(-1), c.c_int(-1))
+        assert client.query(p.api.cuDeviceGetAttribute, c.byref(major), 75, device) == 0
+        assert client.query(p.api.cuDeviceGetAttribute, c.byref(minor), 76, device) == 0
+        assert client.both(p.api.cuDeviceComputeCapability, c.byref(pair[0]), c.byref(pair[1]), device) == 0
+        got = {(major.value, minor.value), (pair[0].value, pair[1].value)}
+        want = v100 if p.archs[device] == 70 else divmod(p.archs[device], 10)
+        assert got == {want}, f"device {device} (sm_{p.archs[device]}) answered {got}, not {want}"
+
+    for device in later:
+        p.current(device)
+        assert client.module(p.api.cuModuleLoadData, c.byref(c.c_void_p()), keep(TEXT)) == 0
+        answers(device)
+    if not v100s:
+        library = c.c_void_p()
+        assert client.library(p.api.cuLibraryLoadData, c.byref(library), keep(CUBIN)) == 0
+        found, kernel = p.kernel(library, TRANSLATED, later[0])
+        assert found == 0
+        for device in later:
+            value = c.c_int(-1)
+            assert client.binary(p.api.cuKernelGetAttribute, c.byref(value), kernel, device) == 0
+            assert value.value == p.archs[device], f"device {device}: machine code of sm_{value.value}"
+    assert told_lines() == [], f"said before the runtime was told of a V100: {told_lines()}"
+    if not v100s:
+        return
+    p.current(v100s[0])
+    assert client.library(p.api.cuLibraryLoadData, c.byref(c.c_void_p()), keep(CUBIN)) == 0
+    for device in v100s:
+        answers(device)
+    lines = told_lines()
+    # Beside a later card the line names the V100s; with V100s only it is what it always was.
+    head = f"[volta-forever] {os.environ['MIXED_CLIENT']} is told compute capability {v100[0]}.{v100[1]}"
+    if later:
+        head += f" for GPU {', '.join(map(str, v100s))} "
+    tail = ", as VF_CAPABILITY asks" if asked else ": its code starts there"
+    assert len(lines) == 1 and lines[0].startswith(head) and lines[0].endswith(tail), \
+        f"not one line that starts {head!r} and ends {tail!r}: {lines}"
+    assert later or lines[0] == head + tail, lines
+    for device in later:
+        answers(device)
+    assert told_lines() == lines, told_lines()
+
+
+# Each by default and at VF_CAPABILITY=8.0, with CLIENT.
+TOLD = {
+    "told-later-only": ([86], told),
+    "told-later-only-two": ([86, 89], told),
+    "told-mixed": ([70, 86], told),
+    "told-mixed-later-first": ([86, 70], told),
+    "told-mixed-two": ([70, 86, 70], told),
+    "told-mixed-turing": ([75, 70, 86], told),
+    "told-v100-only": ([70, 70], told),
+}
+
+
 def child(proxy, mock, case):
-    archs, run = CASES[case]
+    archs, run = {**CASES, **TOLD}[case]
     run(Process(proxy, mock, archs))
 
 
 def run(proxy, mock, case, tmp, **settings):
+    """Case `case` in a process of its own, with `settings` in its environment (None: not set)."""
     env = dict(os.environ, VF_REAL_LIBCUDA=mock, VF_PROXY_CACHE="0", VF_LOG=str(Path(tmp) / f"{case}.log"),
                VF_LOG_LEVEL="2")
     env.update(settings)
+    env = {name: value for name, value in env.items() if value is not None}
     Path(env["VF_LOG"]).unlink(missing_ok=True)
     done = subprocess.run([sys.executable, __file__, proxy, mock, case], env=env, timeout=300,
                           capture_output=True, text=True)
-    label = " ".join(f"{k}={v}" for k, v in settings.items() if k != "MIXED_OUT")
+    label = " ".join(f"{k}={v}" for k, v in settings.items() if k not in ("MIXED_OUT", "MIXED_CLIENT") and v)
     print(f"{'ok  ' if done.returncode == 0 else 'FAIL'}  {case} {label}".rstrip())
     if done.returncode != 0:
         print("      " + (done.stderr.strip().splitlines() or ["(nothing)"])[-1])
@@ -334,6 +442,14 @@ if __name__ == "__main__":
         for lazy in ("1", "0"):
             ok &= cache(proxy, mock, tmp, ("v100-only", "later-only", "mixed-later"), lazy)
             ok &= cache(proxy, mock, tmp, ("mixed-later", "later-only", "v100-only"), lazy)
-        print("PASS mixed_gpus: a later card is given its own code, in a process with a V100 and without"
+        client = Path(tmp) / "runtime" / "libcudart.so.13"
+        client.parent.mkdir()
+        subprocess.run(["cc", "-shared", "-fPIC", "-O0", "-o", str(client), "-x", "c", "-"], input=CLIENT, text=True,
+                       check=True)
+        for case in TOLD:
+            for asked in (None, "8.0"):
+                ok &= run(proxy, mock, case, tmp, VF_CAPABILITY=asked, MIXED_CLIENT=str(client))
+        print("PASS mixed_gpus: a later card is given its own code and told its own capability, in a process with a "
+              "V100 and without"
               if ok else "FAIL mixed_gpus")
         sys.exit(0 if ok else 1)

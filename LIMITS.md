@@ -1255,6 +1255,18 @@ on the later card first, and on the V100 later, is a process with both from its 
   by kernel holds the V100's PTX only), so the first start of a program with a large library of
   PTX takes longer there. The layer's cache holds only what is made for the V100: what a later
   card is given is never taken from it.
+- **What a program is told.** Only a V100 is told another compute capability than its own, as in
+  a process of V100s only (7.5 to CUDA 13 code by default, or what `VF_CAPABILITY` asks). Every other
+  GPU is told its own, to every caller: by `cuDeviceGetAttribute`, `cuDeviceComputeCapability`, NVML
+  through the audit library (decided at each answer, by the driver's answer for that GPU) and the
+  architecture of a kernel's machine code. The line that says what a library is told (`VF_LOG_LEVEL=2`) is
+  said once that library is told of a V100, and names the V100s:
+  `.../libcudart.so.13 is told compute capability 7.5 for GPU 0 (sm_70; the others of this process
+  are told their own): its code starts there`. A process without a V100 has no such line. Until this
+  release such a process said `libcudart.so.13 is told compute capability 7.5: its code starts
+  there` at the runtime's first question about its card, which was answered its own all the same
+  (an RTX 3090 alone: PyTorch read (8, 6), and nothing was translated; issue #27). The line came
+  from the proxy, which looked at the caller before it looked at the device; no answer was changed.
 - **What is not right in such a process.** The libraries that `vf` routes to their CUDA 12.9
   builds (cuBLAS and the others, `INSTALL.md`) are routed for the whole process. cuBLAS and
   cuBLASLt 12.9 carry machine code for sm_80, sm_86, sm_89, sm_90 and Blackwell's sm_100, sm_103,

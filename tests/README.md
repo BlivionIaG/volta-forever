@@ -513,7 +513,9 @@ whole for it, or of a name the library does not have). The second checks the com
 code is for different GPUs, on a stand-in driver with a V100 and three later cards, with and
 without the launcher's marker and `VF_CAPABILITY`; it needs gcc and objcopy. The third checks
 the capability that NVML gives through the audit library, by `ctypes` (as `pynvml` asks) and
-to a library linked against it; it needs gcc. The fourth checks, with another stand-in, that
+to a library linked against it: a V100 7.5 or what `VF_CAPABILITY` asks under the launcher, a later
+card its own, in a process that asks about both, about the later card only and about the V100
+only, and nothing said of it at `VF_LOG_LEVEL=2`; it needs gcc. The fourth checks, with another stand-in, that
 a kernel refused in an input of the driver's linker is refused in the image the link makes,
 and in a copy of it, that a file of PTX, a cubin or a fat binary given with `cuLinkAddFile` or
 `cuLinkAddFile_v2` reaches the linker as what the layer makes of the same bytes in memory, its
@@ -738,7 +740,18 @@ V100-only one taking nothing adapted. The driver is asked which GPUs the process
 load only, not again at the loads and lookups after it, whether it answers (a V100 and an sm_86
 card) or not (`cuDeviceGetCount` failing with 801). A process of V100s only (the control) is given the translation
 alone and its PTX deferred, as before. Every case but the control fails without the change of issue
-#27. It needs a C compiler.
+#27. Then what a CUDA 13 runtime (a library of the test's named `libcudart.so.13`) is told of each
+GPU, by default and at `VF_CAPABILITY=8.0`, and when it is said (`told-*`): with later cards only
+(sm_86; sm_86 and sm_89), every answer of `cuDeviceGetAttribute` (75, 76), `cuDeviceComputeCapability`
+and `cuKernelGetAttribute` (the architecture of a kernel's machine code) is the card's own, after a
+module loaded in each card's context and a library, and no line says what the runtime is told; with
+a V100 and an sm_86 card, either first, two V100s beside one, and a Turing card (sm_75) with both, the
+later cards' questions and loads first, answered their own with no line, then the V100's, answered
+7.5 (8.0) with one line that names the V100s (`for GPU 0, 2 (sm_70; ...)`), then the later cards
+again, their own; with V100s only (the control), 7.5 (8.0) and the line as it always was. Every case
+but the control fails at 137c050 (the line was said at the runtime's first question about a later
+card, or at its first load at `VF_CAPABILITY=8.0`; the answers were already right). It needs a C
+compiler.
 
 ### Forwarding stack test (`tests/forward/`)
 
