@@ -90,6 +90,10 @@ pub fn version_script(spec: &LibSpec, entries: &[Entry]) -> String {
     out
 }
 
+fn cudart_prop_adapter_needed(spec: &LibSpec, name: &str) -> bool {
+    spec.key == "cudart" && matches!(name, "cudaGetDeviceProperties" | "cudaGetDeviceProperties_v2")
+}
+
 pub fn write_sources(
     spec: &LibSpec,
     entries: &[Entry],
@@ -102,6 +106,9 @@ pub fn write_sources(
     let mut slot_of: BTreeMap<&str, usize> = BTreeMap::new();
     let mut targets: Vec<(&str, Option<&str>)> = Vec::new(); // (target name, note)
     for e in entries {
+        if cudart_prop_adapter_needed(spec, &e.name) {
+            continue;
+        }
         if let Action::Forward { target } | Action::ForwardStatus { target, .. } = &e.action {
             slot_of.insert(&e.name, targets.len());
             targets.push((target, e.note.as_deref()));
@@ -207,6 +214,58 @@ pub fn write_sources(
         writeln!(c, "    case {old}: return {new};").unwrap();
     }
     c.push_str("    default: return status;\n    }\n}\n");
+
+    if spec.key == "cudart" {
+        c.push_str(
+            r#"
+// Translate CUDA 12 cudaDeviceProp (1032 B) layout into CUDA 13 cudaDeviceProp (1008 B).
+static int vf_cudart13_get_device_properties(void *prop13, int device) {
+    static int (*real_fn)(void *, int);
+    int (*fn)(void *, int) = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties_v2");
+        if (!fn) fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties");
+        if (!fn) {
+            fprintf(stderr, "[volta-forever] %s: cudaGetDeviceProperties missing\n", VF_LIB);
+            abort();
+        }
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+    }
+    unsigned char prop12[2048];
+    memset(prop12, 0, sizeof(prop12));
+    int rc = fn(prop12, device);
+    if (rc == 0 && prop13) {
+        static const struct { unsigned short dst, src, len; } map12to13[] = {
+            {   0,   0, 284 },
+            { 288, 288,  60 },
+            { 352, 352,  32 },
+            { 384, 388,   4 },
+            { 388, 396,   8 },
+            { 396, 408,   8 },
+            { 404, 420, 188 },
+            { 592, 612,  28 },
+            { 624, 640,  28 },
+            { 652, 672,  20 },
+            { 672, 696,  24 },
+            { 704, 728,  52 },
+        };
+        memset(prop13, 0, 1008);
+        for (size_t i = 0; i < sizeof(map12to13) / sizeof(map12to13[0]); ++i) {
+            memcpy((unsigned char *)prop13 + map12to13[i].dst,
+                   prop12 + map12to13[i].src, map12to13[i].len);
+        }
+    }
+    return vf_fwd_xlat(rc);
+}
+EXPORT int cudaGetDeviceProperties(void *prop13, int device) {
+    return vf_cudart13_get_device_properties(prop13, device);
+}
+EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device) {
+    return vf_cudart13_get_device_properties(prop13, device);
+}
+"#,
+        );
+    }
 
     c.push_str("\n// Functions the 12.9 library does not serve.\n");
     for e in entries {
