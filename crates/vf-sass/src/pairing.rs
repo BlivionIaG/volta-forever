@@ -2395,4 +2395,55 @@ mod tests {
         assert!(p.sites.contains_key(&hmma_idx2));
         assert!(p.loads.contains_key(&ldsm_idx));
     }
+
+    #[test]
+    fn reaching_for_forms_tracks_kills_guards_loops_and_unreachable_code() {
+        // (The test that pull request #23 wrote for a dense table of `Flow::reaching`, which main
+        // had replaced with `reaching_for_forms` (pull request #16): the same function and the
+        // same definitions, asked of R8 and R9 at every instruction as a product's A would be.)
+        let mut decoder = Decoder::new(75);
+        // 0: MOV R8, 0 (unguarded: kills R8)
+        // 1: @P0 MOV R8, 0 (guarded: adds 1 without killing 0)
+        // 2: NOP (reached from 1 and from 3)
+        // 3: @P0 BRA 2 (back to 2, or on to 4)
+        // 4: MOV R8, 0 (kills R8)
+        // 5: EXIT
+        // 6: MOV R8, 0 (not reached)
+        let mov_r8_p0: u128 = 0x000fc20000000f000000000000080802;
+        let mov_r8: u128 = 0x000fc20000000f000000000000087802;
+        let nop = 0x000fc00000000000_0000000000007918u128;
+        let bra_p0_back = {
+            // From instruction 3 to instruction 2: 16 * 2 - 16 * 3 - 16 = -32 bytes.
+            let base: u128 = 0x000fc200018000000000000000007947;
+            let d = decoder.decode(base).unwrap();
+            let (fid, scale) = crate::translate::find_relative_decoded(&d, 75).unwrap();
+            let dist = (-32i64) / scale as i64;
+            let width = crate::field::width(fid);
+            crate::field::put(fid, base, (dist as u64) & ((1u64 << width) - 1))
+        };
+        let exit = 0x000fc20003800000000000000000794du128;
+        let words = [mov_r8, mov_r8_p0, nop, bra_p0_back, mov_r8, exit, mov_r8];
+        let src: Vec<Decoded> = words.into_iter().map(|w| decoder.decode(w).unwrap()).collect();
+        let entries = Some(HashSet::from([2usize]));
+        let flow = Flow::new(&src, &[], &entries);
+        assert!(flow.known);
+        let forms: BTreeMap<usize, Option<ProductForm>> = (0..src.len()).map(|i| (i, Some((0, 8, 8, None)))).collect();
+        let reach = flow.reaching_for_forms(&forms, &[8, 9]);
+        // Slot 0 is A's first register (R8), slot 1 the one above it (R9).
+        let defs = |i: usize, slot: usize| -> Option<BTreeSet<Option<usize>>> {
+            let d = reach.get(&i)?[slot].as_ref()?;
+            let mut s: BTreeSet<Option<usize>> = d.locs.iter().map(|&j| Some(j)).collect();
+            if d.has_none {
+                s.insert(None);
+            }
+            Some(s)
+        };
+        assert_eq!(defs(0, 0), Some(BTreeSet::from([None])));
+        assert_eq!(defs(1, 0), Some(BTreeSet::from([Some(0)])));
+        assert_eq!(defs(2, 0), Some(BTreeSet::from([Some(0), Some(1)])));
+        assert_eq!(defs(4, 0), Some(BTreeSet::from([Some(0), Some(1)])));
+        assert_eq!(defs(5, 0), Some(BTreeSet::from([Some(4)])));
+        assert_eq!(defs(5, 1), Some(BTreeSet::from([None])));
+        assert!(!reach.contains_key(&6));
+    }
 }
