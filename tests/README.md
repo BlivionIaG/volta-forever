@@ -160,7 +160,33 @@ Where the GPU scripts write:
   each GPU's primary context and with none, its kernels taken and launched on every GPU of the
   process: the division that the layer translates gives the host's quotients on each; the kernel
   that it does not translate is refused on a V100 and gives the host's sum on a card of major 8
-  (issue #27).
+  (issue #27). Which GPU is which, the test learns at `VF_CAPABILITY=7.0`, which it sets itself in a
+  first process (every GPU is then told its own architecture: the test calls the driver from
+  libffi, which the layer tells 7.5 of a V100 by default under `vf`); in a second, without
+  `VF_CAPABILITY`, it checks what each GPU is told (a V100 7.5, 7.0 without the launcher; any other
+  GPU its own) and the library again. On one V100 under `vf`:
+
+  ```
+  VF_CAPABILITY=7.0 (every GPU is told its own architecture):
+  ok    loaded under GPU 0 (sm_70), on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_divides 1000/1000 quotients equal to the host's
+  ok    loaded under GPU 0 (sm_70), on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_not_translated refused (218, NULL)
+  ok    loaded under no context, on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_divides 1000/1000 quotients equal to the host's
+  ok    loaded under no context, on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_not_translated refused (218, NULL)
+  VF_CAPABILITY unset (a V100 is told what the layer tells this program, any other GPU its own):
+  ok    GPU 0 Tesla V100-SXM2-32GB (sm_70) is told 7.5
+  ok    loaded under GPU 0 (sm_70), on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_divides 1000/1000 quotients equal to the host's
+  ok    loaded under GPU 0 (sm_70), on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_not_translated refused (218, NULL)
+  ok    loaded under no context, on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_divides 1000/1000 quotients equal to the host's
+  ok    loaded under no context, on GPU 0 Tesla V100-SXM2-32GB (sm_70): k_not_translated refused (218, NULL)
+  PASS mixed-gpus: one library on 1 GPU, loaded under each and none, at VF_CAPABILITY=7.0 and unset
+  ```
+
+  Beside a later card, in each run, a line for each load (under each GPU and none) and each GPU,
+  where a card of major 8 gives `k_not_translated (1.625, -0.75) (the host: (1.625, -0.75))`, and in
+  the second run a line for each GPU told (`ok    GPU 1 NVIDIA GeForce RTX 3090 (sm_86) is told 8.6,
+  its own`). Until 2026-12-01 the test took what it was told for the architecture: on the V100,
+  told 7.5 under `vf`, it printed `k_not_translated: no sm_80 code runs on sm_75 (lookup 218)` and
+  did not check the refusal (seen by the reporter of issue #27).
 - `forward.sh`: for each of ten libraries, a program built against CUDA 13.5 calls a few
   functions through the forwarding library and gets the host's result, five of them again under
   `CUDA_MODULE_LOADING=EAGER` (cuBLAS is exercised by `run.sh`, under both loading modes).
