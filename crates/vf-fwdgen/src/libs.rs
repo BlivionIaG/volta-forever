@@ -48,7 +48,7 @@ macro_rules! npp {
             rename_prefix: None,
             status_prefixes: &["nppi", "npps"],
             for_stream: false,
-        cuda12_self_only: false,
+            cuda12_self_only: false,
         }
     };
 }

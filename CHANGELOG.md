@@ -5,6 +5,7 @@
 ### Added
 
 - `vf-sass`, `vf-adapt`, and `reference/translate.py`: parameterize the target Volta SM (`Options::target_sm`, `VF_DEVICE_SM`) so `sm_70` remains the default for V100 while `sm_72` can be targeted for Jetson AGX Xavier (GV11B).
+- `vf-fwdgen`, `bf16tc`, and `tests/forward`: support AArch64 (`AAPCS64`) forwarding trampolines, ABI/stack classification (`x0..x7` / `d0..d7`, >16 B composites passed by pointer, guarded-stack test harness), CUDA 12.6 self-forwarding, `sm_72` `bf16tc` kernels/stubs/runtime, and `libcudart.so.13` `cudaDeviceProp` / `cudaMemPrefetchAsync` / `cudaMemAdvise` ABI adaptation.
 
 ## 0.1.7 (2026-12-01)
 

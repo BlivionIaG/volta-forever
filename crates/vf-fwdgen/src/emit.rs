@@ -411,4 +411,48 @@ mod tests {
     fn c_strings_are_escaped() {
         assert_eq!(c_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
     }
+
+    #[test]
+    fn write_sources_emits_arch_trampolines_and_cudart_prop_adapter() {
+        let spec = LIBS.iter().find(|l| l.key == "cudart").unwrap();
+        let entries = [
+            entry("cudaGetDeviceCount", Some("libcudart.so.13")),
+            entry("cudaGetDeviceProperties", Some("libcudart.so.13")),
+            entry("cudaGetDeviceProperties_v2", Some("libcudart.so.13")),
+            Entry {
+                name: "cudaDeviceSynchronize".into(),
+                version: Some("libcudart.so.13".into()),
+                action: Action::ForwardStatus {
+                    target: "cudaDeviceSynchronize".into(),
+                    words: 2,
+                },
+                adapted: None,
+                note: None,
+            },
+        ];
+        let dir = std::env::temp_dir().join(format!("vf-fwdgen-emit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slots = write_sources(spec, &entries, "libcudart.so.12", &vec![(1, 2)], &dir).unwrap();
+        assert_eq!(slots, 2);
+
+        let asm = std::fs::read_to_string(dir.join("fwd.S")).unwrap();
+        let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if cfg!(target_arch = "aarch64") {
+            assert!(asm.contains("bti c"));
+            assert!(asm.contains("b vf_fwd_slow"));
+            assert!(asm.contains("mov x17, #2\n    b vf_fwd_status_entry"));
+        } else {
+            assert!(asm.contains("endbr64"));
+            assert!(asm.contains("jmp vf_fwd_slow"));
+            assert!(asm.contains("mov $2,%r10d\n    jmp vf_fwd_status_entry"));
+        }
+        assert!(!asm.contains("\ncudaGetDeviceProperties:"));
+        assert!(!asm.contains("\ncudaGetDeviceProperties_v2:"));
+        assert!(c.contains("vf_cudart13_get_device_properties"));
+        assert!(c.contains("EXPORT int cudaGetDeviceProperties(void *prop13, int device)"));
+        assert!(c.contains("EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device)"));
+        assert!(c.contains("case 1: return 2;"));
+    }
 }
