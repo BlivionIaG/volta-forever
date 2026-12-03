@@ -144,7 +144,11 @@ pub fn write_variant_sources(
                     } else {
                         writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
                     }
-                    writeln!(asm, "    cbz x17, 1f\n    br x17\n1:  mov x16, #{j}\n    b vf_icpt_slow").unwrap();
+                    writeln!(
+                        asm,
+                        "    cbz x17, 1f\n    br x17\n1:  mov x16, #{j}\n    b vf_icpt_slow"
+                    )
+                    .unwrap();
                 }
                 (Action::Forward { .. }, None) => {
                     let off = 8 * i;
@@ -647,13 +651,16 @@ pub fn check_kernels() -> Vec<String> {
                 .map(|e| (e.kind(), e.sm(), e.is_compressed()))
                 .collect();
             let valid = if cfg!(target_arch = "aarch64") {
-                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
-                    || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
+                kinds == [(vf_fatbin::KIND_ELF, 70, false)] || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
             } else {
                 kinds == [(vf_fatbin::KIND_ELF, 70, false)]
             };
             if !valid {
-                let want_sm = if cfg!(target_arch = "aarch64") { "sm_70 or sm_72" } else { "sm_70" };
+                let want_sm = if cfg!(target_arch = "aarch64") {
+                    "sm_70 or sm_72"
+                } else {
+                    "sm_70"
+                };
                 problems.push(format!(
                     "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed {want_sm} image"
                 ));
@@ -873,7 +880,11 @@ mod tests {
         assert_eq!(got, PINNED_DEFAULT, "the default forwarders' sources changed");
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(got[1..], PINNED_DEFAULT[1..], "the default forwarders' C/version sources changed");
+            assert_eq!(
+                got[1..],
+                PINNED_DEFAULT[1..],
+                "the default forwarders' C/version sources changed"
+            );
             let d = temp("default-asm");
             crate::emit::write_sources(spec, &entries(), "libcublas.so.12", &vec![(13, 14)], &d).unwrap();
             let asm = std::fs::read_to_string(d.join("fwd.S")).unwrap();

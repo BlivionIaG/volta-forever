@@ -60,10 +60,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 pub fn selected<'a>(args: &Args) -> Result<Vec<&'a LibSpec>, String> {
     match &args.only {
         None if args.new.is_some() => Ok(LIBS.iter().filter(|l| !l.cuda12_self_only).collect()),
-        None => Ok(LIBS
-            .iter()
-            .filter(|l| args.old.join(l.old_name).exists())
-            .collect()),
+        None => Ok(LIBS.iter().filter(|l| args.old.join(l.old_name).exists()).collect()),
         Some(keys) => keys
             .iter()
             .map(|k| LIBS.iter().find(|l| l.key == k).ok_or(format!("no library `{k}`")))
@@ -174,7 +171,12 @@ fn status_diff(spec: &LibSpec, args: &Args, new_include: &Path, work: &Path) -> 
     Ok(Some(diff))
 }
 
-fn type_sizes(spec: &LibSpec, new_include: &Path, protos: &ProtoMap, work: &Path) -> Result<BTreeMap<String, usize>, String> {
+fn type_sizes(
+    spec: &LibSpec,
+    new_include: &Path,
+    protos: &ProtoMap,
+    work: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
     let mut types = std::collections::BTreeSet::new();
     for p in protos.values() {
         for param in protos::split_params(&p.params) {
@@ -185,13 +187,7 @@ fn type_sizes(spec: &LibSpec, new_include: &Path, protos: &ProtoMap, work: &Path
     }
     let types: Vec<String> = types.into_iter().collect();
     let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-    protos::type_sizes(
-        new_include,
-        &headers,
-        &types,
-        work,
-        &format!("types-{}", spec.key),
-    )
+    protos::type_sizes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
 }
 
 fn type_abi_classes(
@@ -202,13 +198,7 @@ fn type_abi_classes(
 ) -> Result<BTreeMap<String, protos::AbiClass>, String> {
     let types: Vec<(String, usize)> = sizes.iter().map(|(t, s)| (t.clone(), *s)).collect();
     let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-    protos::type_abi_classes(
-        new_include,
-        &headers,
-        &types,
-        work,
-        &format!("types-{}", spec.key),
-    )
+    protos::type_abi_classes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
 }
 
 fn generate(args: &Args) -> Result<(), String> {
@@ -258,8 +248,7 @@ fn generate(args: &Args) -> Result<(), String> {
             (new, new_inc, diff, entries)
         } else {
             let new = synthesize_new_library(spec, &old);
-            let old_names: std::collections::BTreeSet<&str> =
-                old.exports.iter().map(|s| s.name.as_str()).collect();
+            let old_names: std::collections::BTreeSet<&str> = old.exports.iter().map(|s| s.name.as_str()).collect();
             let entries: Vec<plan::Entry> = new
                 .exports
                 .iter()
@@ -269,14 +258,10 @@ fn generate(args: &Args) -> Result<(), String> {
                             "cudaMemPrefetchAsync" if old_names.contains("cudaMemPrefetchAsync_v2") => {
                                 "cudaMemPrefetchAsync_v2".to_string()
                             }
-                            "cudaMemPrefetchAsync_ptsz"
-                                if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") =>
-                            {
+                            "cudaMemPrefetchAsync_ptsz" if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") => {
                                 "cudaMemPrefetchAsync_v2_ptsz".to_string()
                             }
-                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => {
-                                "cudaMemAdvise_v2".to_string()
-                            }
+                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => "cudaMemAdvise_v2".to_string(),
                             _ => sym.name.clone(),
                         }
                     } else {
@@ -319,13 +304,7 @@ fn generate(args: &Args) -> Result<(), String> {
             let n = bf16::write_variant_sources(spec, variant, &entries, &target, &renumbering, &vdir)?;
             emit::write_status_source(spec, &vdir)?;
             report::write_manifest(&vdir, &entries)?;
-            emit::build(
-                spec,
-                &entries,
-                &vdir,
-                &new_include,
-                &args.out.join(bf16::DIR),
-            )?;
+            emit::build(spec, &entries, &vdir, &new_include, &args.out.join(bf16::DIR))?;
             eprintln!(
                 "built {}/{} ({n} functions for the bf16 runtime)",
                 bf16::DIR,
